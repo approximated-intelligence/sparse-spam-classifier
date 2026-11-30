@@ -7,5 +7,5 @@ __pycache__
 output
 uv.lock
 data
-checkpoint-*
+checkpoint*
 datasets
