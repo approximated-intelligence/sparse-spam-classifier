@@ -15,6 +15,7 @@ from model_definition import (
     SPARSE_MODE_TO_ID,
     SPARSE_MODES,
     ModernBertWithSparseHeadModel,
+    collect_invalid_token_ids,
 )
 
 
@@ -60,10 +61,15 @@ def main() -> None:
     args = parser.parse_args()
     assert args.eval_ratio >= 0.0, "--eval-ratio must be >= 0.0"
     device = torch.device("cpu")
-    tokenizer = AutoTokenizer.from_pretrained(
-        "models/ettin-encoder-17m", local_files_only=True, use_fast=True
+    tok_src = (
+        args.model
+        if os.path.isfile(os.path.join(args.model, "tokenizer.json"))
+        else "models/ettin-encoder-17m"
     )
-    assert tokenizer.is_fast, "Expected fast tokenizer for ettin-encoder-17m"
+    tokenizer = AutoTokenizer.from_pretrained(
+        tok_src, local_files_only=True, use_fast=True
+    )
+    assert tokenizer.is_fast, f"Expected fast tokenizer for {tok_src}"
     if args.sparse_mode == "learned":
         model = ModernBertWithSparseHeadModel.from_pretrained(
             args.model, local_files_only=True
@@ -73,22 +79,11 @@ def main() -> None:
         special_ids_arr = np.empty(0, dtype=np.int64)
     else:
         model = None
-        cfg = AutoConfig.from_pretrained(
-            "models/ettin-encoder-17m", local_files_only=True
-        )
+        cfg = AutoConfig.from_pretrained(tok_src, local_files_only=True)
         vocab_size = int(cfg.vocab_size)
-        sids = set(tokenizer.all_special_ids) | {
-            int(getattr(cfg, a))
-            for a in (
-                "cls_token_id",
-                "sep_token_id",
-                "pad_token_id",
-                "bos_token_id",
-                "eos_token_id",
-            )
-            if getattr(cfg, a, None) is not None
-        }
-        special_ids_arr = np.array(sorted(sids), dtype=np.int64)
+        special_ids_arr = np.array(
+            collect_invalid_token_ids(tokenizer, cfg), dtype=np.int64
+        )
     assert vocab_size <= 65535, f"vocab_size {vocab_size} exceeds uint16 range"
     ham_dirs = args.ham or ["./maildir/ham"]
     spam_dirs = args.spam or ["./maildir/spam"]
@@ -130,6 +125,7 @@ def main() -> None:
     out.flush()
     t0 = time.monotonic()
     try:
+        norm_n, norm_mean, norm_m2 = (0, 0.0, 0.0)
         window_size = max(args.batch_size, args.macro_batch_size)
         for w_start in range(0, len(records), window_size):
             window = records[w_start : w_start + window_size]
@@ -137,9 +133,13 @@ def main() -> None:
             for offset, item in enumerate(window):
                 g_idx = w_start + offset
                 split = "eval" if g_idx < len(eval_records) else "train"
+                t_item = time.monotonic()
+                n_bytes = 0
                 try:
                     with open(item["path"], "rb") as f:
-                        mid, text = normalize_email(f.read())
+                        raw = f.read()
+                    n_bytes = len(raw)
+                    mid, text = normalize_email(raw)
                 except Exception as exc:
                     print(
                         f"EXCEPTION_TODO::{type(exc).__name__}: {exc}",
@@ -147,6 +147,20 @@ def main() -> None:
                         flush=True,
                     )
                     mid, text = ("<error>", "")
+                dt_item = time.monotonic() - t_item
+                if norm_n >= 20:
+                    norm_std = (norm_m2 / (norm_n - 1)) ** 0.5
+                    if norm_std > 0.0 and dt_item > norm_mean + 3.0 * norm_std:
+                        z_sc = (dt_item - norm_mean) / norm_std
+                        print(
+                            f"SLOW_EMAIL_3SIGMA::z={z_sc:.1f} dt={dt_item:.3f}s (mean={norm_mean:.4f}s std={norm_std:.4f}s) bytes={n_bytes} idx={g_idx} path={item['path']}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                norm_n += 1
+                delta = dt_item - norm_mean
+                norm_mean += delta / norm_n
+                norm_m2 += delta * (dt_item - norm_mean)
                 if manifest_fh is not None:
                     manifest_fh.write(
                         f"{g_idx}\t{split}\t{int(item['label'])}\t{item['path']}\t{mid}\n"
@@ -154,8 +168,11 @@ def main() -> None:
                 texts.append(text)
             if manifest_fh is not None:
                 manifest_fh.flush()
+            raw_ids = tokenizer(
+                texts, truncation=True, max_length=args.max_length, padding=False
+            )["input_ids"]
             if args.sparse_mode != "learned":
-                ordered_out = []
+                ordered_out: list[bytes] = []
                 for item, seq_ids in zip(window, raw_ids):
                     arr = np.asarray(seq_ids, dtype=np.int64)
                     if len(special_ids_arr) > 0 and len(arr) > 0:
@@ -178,43 +195,40 @@ def main() -> None:
                         struct.pack("<BH", int(item["label"]), len(ib) // 2) + ib + vb
                     )
             else:
-                raw_ids = tokenizer(
-                    texts, truncation=True, max_length=args.max_length, padding=False
-                )["input_ids"]
                 normed = sorted(
                     zip(range(len(window)), window, raw_ids), key=lambda r: len(r[-1])
                 )
-                ordered_out: list[bytes] = [b""] * len(window)
-            for b_start in range(0, len(normed), args.batch_size):
-                sub = normed[b_start : b_start + args.batch_size]
-                enc = tokenizer.pad(
-                    {"input_ids": [r[-1] for r in sub]},
-                    padding="longest",
-                    pad_to_multiple_of=64,
-                    return_tensors="pt",
-                ).to(device)
-                tok_lens = sorted(enc["attention_mask"].sum(dim=1).tolist())
-                padded_len = int(enc["input_ids"].shape[-1])
-                n_tok = len(tok_lens)
-                q50 = tok_lens[n_tok // 2] if n_tok else 0
-                q90 = tok_lens[min(n_tok - 1, int(n_tok * 0.9))] if n_tok else 0
-                q95 = tok_lens[min(n_tok - 1, int(n_tok * 0.95))] if n_tok else 0
-                print(
-                    f"Batch tokens: seq_len={padded_len} min={min(tok_lens)} p50={q50} avg={sum(tok_lens) / max(n_tok, 1):.0f} p90={q90} p95={q95} max={max(tok_lens)}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                with torch.inference_mode():
-                    embs = model(**enc)["embeddings"]
-                for (orig_off, item, _), row in zip(sub, embs):
-                    (nz,) = torch.nonzero(row > 0.0, as_tuple=True)
-                    ids_bytes = nz.cpu().numpy().astype("<u2").tobytes()
-                    vals_bytes = row[nz].float().cpu().numpy().astype("<f4").tobytes()
-                    ordered_out[orig_off] = (
-                        struct.pack("<BH", int(item["label"]), len(ids_bytes) // 2)
-                        + ids_bytes
-                        + vals_bytes
+                ordered_out = [b""] * len(window)
+                for b_start in range(0, len(normed), args.batch_size):
+                    sub = normed[b_start : b_start + args.batch_size]
+                    enc = tokenizer.pad(
+                        {"input_ids": [r[-1] for r in sub]},
+                        padding="longest",
+                        pad_to_multiple_of=64,
+                        return_tensors="pt",
+                    ).to(device)
+                    tok_lens = sorted(enc["attention_mask"].sum(dim=1).tolist())
+                    padded_len = int(enc["input_ids"].shape[-1])
+                    n_tok = len(tok_lens)
+                    q50 = tok_lens[n_tok // 2] if n_tok else 0
+                    q90 = tok_lens[min(n_tok - 1, int(n_tok * 0.9))] if n_tok else 0
+                    q95 = tok_lens[min(n_tok - 1, int(n_tok * 0.95))] if n_tok else 0
+                    print(
+                        f"Batch tokens: seq_len={padded_len} min={min(tok_lens)} p50={q50} avg={sum(tok_lens) / max(n_tok, 1):.0f} p90={q90} p95={q95} max={max(tok_lens)}",
+                        file=sys.stderr,
+                        flush=True,
                     )
+                    with torch.inference_mode():
+                        embs = model(**enc)["embeddings"]
+                    for (orig_off, item, _), row in zip(sub, embs):
+                        (nz,) = torch.nonzero(row > 0.0, as_tuple=True)
+                        ib = nz.cpu().numpy().astype("<u2").tobytes()
+                        vb = row[nz].float().cpu().numpy().astype("<f4").tobytes()
+                        ordered_out[orig_off] = (
+                            struct.pack("<BH", int(item["label"]), len(ib) // 2)
+                            + ib
+                            + vb
+                        )
             out.write(b"".join(ordered_out))
             out.flush()
             done = w_start + len(window)

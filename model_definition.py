@@ -11,6 +11,8 @@ from transformers import (
     ModernBertConfig,
     ModernBertForMaskedLM,
     ModernBertModel,
+    PretrainedConfig,
+    PreTrainedModel,
 )
 
 
@@ -85,14 +87,6 @@ AutoModelForMaskedLM.register(
 class ModernBertWithSparseHeadConfig(ModernBertConfig):
     model_type = "modern-bert-with-sparse-head"
 
-    def __init__(self, sparse_mode: str = "learned", **kwargs):
-        super().__init__(**kwargs)
-        if sparse_mode not in SPARSE_MODES:
-            raise ValueError(
-                f"sparse_mode must be one of {SPARSE_MODES}, got {sparse_mode!r}"
-            )
-        self.sparse_mode = sparse_mode
-
 
 class ModernBertWithSparseHeadModel(ModernBertForMaskedLM):
     config_class = ModernBertWithSparseHeadConfig
@@ -108,22 +102,6 @@ class ModernBertWithSparseHeadModel(ModernBertForMaskedLM):
             device=self.head.dense.weight.device,
         )
         self.post_init()
-        valid_token_mask = torch.ones(
-            self.config.vocab_size,
-            dtype=torch.bool,
-            device=self.activation_head.weight.device,
-        )
-        for attr in (
-            "cls_token_id",
-            "sep_token_id",
-            "pad_token_id",
-            "bos_token_id",
-            "eos_token_id",
-        ):
-            tok_id = getattr(self.config, attr, None)
-            if tok_id is not None and 0 <= tok_id < self.config.vocab_size:
-                valid_token_mask[tok_id] = False
-        self.register_buffer("valid_token_mask", valid_token_mask, persistent=False)
 
     def setup_for_training(self):
         for p in self.model.parameters():
@@ -139,25 +117,6 @@ class ModernBertWithSparseHeadModel(ModernBertForMaskedLM):
     def forward(self, input_ids, attention_mask, **kwargs):
         batch_size, seq_len = input_ids.shape
         vocab_size = self.model.config.vocab_size
-        sparse_mode = getattr(self.config, "sparse_mode", "learned")
-        if sparse_mode != "learned":
-            with torch.no_grad():
-                embeddings = torch.zeros(
-                    batch_size, vocab_size, dtype=torch.float32, device=input_ids.device
-                )
-                token_mask = (attention_mask * self.valid_token_mask[input_ids]).to(
-                    torch.float32
-                )
-                embeddings = embeddings.scatter_reduce_(
-                    dim=1,
-                    index=input_ids,
-                    src=token_mask,
-                    reduce="amax" if sparse_mode == "binary" else "sum",
-                    include_self=False,
-                )
-                if sparse_mode == "log1p":
-                    embeddings = torch.log1p(embeddings)
-            return {"embeddings": embeddings}
         with torch.no_grad():
             hidden = self.model(
                 input_ids=input_ids, attention_mask=attention_mask
@@ -267,3 +226,84 @@ AutoModel.register(
 AutoModelForMaskedLM.register(
     ModernBertWithSparseAndSpamHeadConfig, ModernBertWithSparseAndSpamHeadModel
 )
+
+
+class BagOfTokensSpamConfig(PretrainedConfig):
+    model_type = "bag-of-tokens-spam"
+
+    def __init__(
+        self,
+        vocab_size: int = 50368,
+        sparse_mode: str = "binary",
+        invalid_token_ids: list[int] | None = None,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        if sparse_mode not in ("binary", "count", "log1p"):
+            raise ValueError(
+                f"BagOfTokensSpamConfig sparse_mode must be binary/count/log1p, got {sparse_mode!r}"
+            )
+        self.vocab_size = int(vocab_size)
+        self.sparse_mode = sparse_mode
+        self.invalid_token_ids = list(invalid_token_ids or [])
+
+
+class BagOfTokensSpamModel(PreTrainedModel):
+    config_class = BagOfTokensSpamConfig
+
+    def __init__(self, config: BagOfTokensSpamConfig):
+        super().__init__(config)
+        self.spam_head = nn.Linear(config.vocab_size, 2, bias=True)
+        valid_mask = torch.ones(config.vocab_size, dtype=torch.bool)
+        for tid in config.invalid_token_ids:
+            if 0 <= int(tid) < config.vocab_size:
+                valid_mask[int(tid)] = False
+        self.register_buffer("valid_token_mask", valid_mask, persistent=False)
+        self.post_init()
+
+    def forward(self, input_ids, attention_mask, **kwargs):
+        batch_size, _ = input_ids.shape
+        embeddings = torch.zeros(
+            batch_size,
+            self.config.vocab_size,
+            dtype=torch.float32,
+            device=input_ids.device,
+        )
+        token_mask = (attention_mask * self.valid_token_mask[input_ids]).to(
+            torch.float32
+        )
+        embeddings = embeddings.scatter_reduce_(
+            dim=1,
+            index=input_ids,
+            src=token_mask,
+            reduce="amax" if self.config.sparse_mode == "binary" else "sum",
+            include_self=False,
+        )
+        if self.config.sparse_mode == "log1p":
+            embeddings = torch.log1p(embeddings)
+        spam_logits = self.spam_head(embeddings)
+        spam_probs = torch.softmax(spam_logits, dim=-1)
+        return {
+            "embeddings": embeddings,
+            "spam_logits": spam_logits,
+            "spam_probs": spam_probs,
+        }
+
+
+AutoConfig.register("bag-of-tokens-spam", BagOfTokensSpamConfig)
+AutoModel.register(BagOfTokensSpamConfig, BagOfTokensSpamModel)
+
+
+def collect_invalid_token_ids(tokenizer, config) -> list[int]:
+    sids = set(tokenizer.all_special_ids)
+    for attr in (
+        "cls_token_id",
+        "sep_token_id",
+        "pad_token_id",
+        "bos_token_id",
+        "eos_token_id",
+    ):
+        tid = getattr(config, attr, None)
+        if tid is not None:
+            sids.add(int(tid))
+    return sorted(sids)

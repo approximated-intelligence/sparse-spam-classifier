@@ -11,9 +11,22 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import IterableDataset
-from transformers import Trainer, TrainerCallback, TrainingArguments
+from transformers import (
+    AutoConfig,
+    AutoTokenizer,
+    Trainer,
+    TrainerCallback,
+    TrainingArguments,
+)
 
-from model_definition import ID_TO_SPARSE_MODE, ModernBertWithSparseAndSpamHeadModel
+from metrics_support import format_cm_line, format_margin_summary, format_margin_tails
+from model_definition import (
+    ID_TO_SPARSE_MODE,
+    BagOfTokensSpamConfig,
+    BagOfTokensSpamModel,
+    ModernBertWithSparseAndSpamHeadModel,
+    collect_invalid_token_ids,
+)
 
 
 def _read_exact(stream, n: int) -> bytes:
@@ -75,19 +88,16 @@ class StdinCachedIterableDataset(IterableDataset):
     def __iter__(self):
         if not self.stream_exhausted:
             stream = sys.stdin.buffer
-            for rec in _iter_records(
-                stream, self.num_records, start_idx=self.num_eval_records
-            ):
-                self.cache.append(rec)
-                yield rec
+            self.cache.extend(
+                _iter_records(stream, self.num_records, start_idx=self.num_eval_records)
+            )
             if stream.read(1):
                 raise RuntimeError("Unexpected trailing data after advertised records")
             self.stream_exhausted = True
-        else:
-            indices = list(range(len(self.cache)))
-            self.rng.shuffle(indices)
-            for idx in indices:
-                yield self.cache[idx]
+        indices = list(range(len(self.cache)))
+        self.rng.shuffle(indices)
+        for idx in indices:
+            yield self.cache[idx]
 
 
 class StdinDenseCollator:
@@ -109,9 +119,11 @@ class StdinDenseCollator:
 
 
 class StdinSpamTrainer(Trainer):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, l1=0.0, ham_weight=10.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.misclassified = Counter()
+        self.l1 = float(l1)
+        self.ham_weight = float(ham_weight)
 
     def compute_loss(
         self, model, inputs, num_items_in_batch=None, return_outputs=False
@@ -120,7 +132,15 @@ class StdinSpamTrainer(Trainer):
         embs = inputs["embs"].to(device)
         labels = inputs["labels"].to(device)
         logits = model(embs)
-        loss = nn.functional.cross_entropy(logits, labels)
+        cw = (
+            torch.tensor([self.ham_weight, 1.0], device=device, dtype=logits.dtype)
+            if self.ham_weight != 1.0
+            else None
+        )
+        loss = nn.functional.cross_entropy(logits, labels, weight=cw)
+        if self.l1 > 0.0:
+            active_cols = (embs != 0).any(dim=0)
+            loss = loss + self.l1 * model.weight[:, active_cols].abs().sum()
         with torch.no_grad():
             preds = logits.argmax(dim=-1)
             for sample_idx, lbl, pred in zip(
@@ -136,11 +156,10 @@ def _eval_confusion_matrix(
     eval_records: list[tuple[int, np.ndarray, np.ndarray, int]],
     vocab_size: int,
     batch_size: int = 256,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     device = next(head.parameters()).device
     collator = StdinDenseCollator(vocab_size)
-    probs_list: list[np.ndarray] = []
-    labels_list: list[np.ndarray] = []
+    probs_list, labels_list, logits_list = ([], [], [])
     head.eval()
     with torch.inference_mode():
         for start in range(0, len(eval_records), batch_size):
@@ -149,24 +168,13 @@ def _eval_confusion_matrix(
             probs = torch.softmax(logits, dim=-1).select(dim=-1, index=1).cpu().numpy()
             probs_list.append(probs)
             labels_list.append(batch["labels"].numpy())
+            logits_list.append(logits.float().cpu().numpy())
     head.train()
-    return (np.concatenate(labels_list), np.concatenate(probs_list))
-
-
-def _format_cm_line(
-    y_true: np.ndarray, p_spam: np.ndarray, threshold: float = 0.5
-) -> str:
-    y_pred = (p_spam >= threshold).astype(np.int64)
-    tp = int(((y_pred == 1) & (y_true == 1)).sum())
-    tn = int(((y_pred == 0) & (y_true == 0)).sum())
-    fp = int(((y_pred == 1) & (y_true == 0)).sum())
-    fn = int(((y_pred == 0) & (y_true == 1)).sum())
-    acc = (tp + tn) / max(len(y_true), 1)
-    prec = tp / (tp + fp) if tp + fp > 0 else 0.0
-    rec = tp / (tp + fn) if tp + fn > 0 else 0.0
-    f1 = 2 * prec * rec / (prec + rec) if prec + rec > 0 else 0.0
-    fpr = fp / (fp + tn) if fp + tn > 0 else 0.0
-    return f"th={threshold:4.2f} acc={acc:.4f} prec={prec:.4f} rec={rec:.4f} f1={f1:.4f} fpr={fpr:.4f} | CM[TP={tp} FP={fp} TN={tn} FN={fn}]"
+    return (
+        np.concatenate(labels_list),
+        np.concatenate(probs_list),
+        np.concatenate(logits_list, axis=0),
+    )
 
 
 class EpochAndSaveCallback(TrainerCallback):
@@ -179,10 +187,13 @@ class EpochAndSaveCallback(TrainerCallback):
         msg = f"[Epoch {ep}/{int(args.num_train_epochs)}] step={state.global_step}/{state.max_steps}"
         if self.dataset.eval_cache and state.is_world_process_zero:
             base_head = model.module if hasattr(model, "module") else model
-            y_true, p_spam = _eval_confusion_matrix(
+            y_true, p_spam, eval_logits = _eval_confusion_matrix(
                 base_head, self.dataset.eval_cache, self.dataset.vocab_size
             )
-            msg += " | EVAL " + _format_cm_line(y_true, p_spam, 0.5)
+            msg += (
+                " | EVAL "
+                + f"{format_cm_line(y_true, p_spam, 0.5)} | {format_margin_summary(y_true, eval_logits[:, 1] - eval_logits[:, 0])}"
+            )
         print(msg, flush=True)
 
     def on_train_end(self, args, state, control, model, **kwargs):
@@ -190,40 +201,58 @@ class EpochAndSaveCallback(TrainerCallback):
             return
         base_head = model.module if hasattr(model, "module") else model
         if self.dataset.eval_cache:
-            y_true, p_spam = _eval_confusion_matrix(
+            y_true, p_spam, eval_logits = _eval_confusion_matrix(
                 base_head, self.dataset.eval_cache, self.dataset.vocab_size
             )
             print(
                 f"\n=== Held-Out Eval Confusion Matrix Sweep (n={len(y_true)}) ===",
                 flush=True,
             )
-            for th in (0.1, 0.2, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 0.99):
-                print(_format_cm_line(y_true, p_spam, th), flush=True)
-        full_model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
-            self.base_model_path,
-            local_files_only=True,
-            sparse_mode=self.dataset.sparse_mode,
+            for th in (
+                0.1,
+                0.2,
+                0.3,
+                0.5,
+                0.7,
+                0.8,
+                0.9,
+                0.95,
+                0.98,
+                0.99,
+                0.995,
+                0.999,
+            ):
+                print(format_cm_line(y_true, p_spam, th), flush=True)
+            margins = (eval_logits[:, 1] - eval_logits[:, 0]).tolist()
+            print(
+                "=== Pre-Softmax Logit Margin (logit_spam - logit_ham) ===", flush=True
+            )
+            for line in format_margin_tails(y_true, margins):
+                print(line, flush=True)
+        tok_src = (
+            self.base_model_path
+            if os.path.isfile(os.path.join(self.base_model_path, "tokenizer.json"))
+            else "models/ettin-encoder-17m"
         )
+        tok = AutoTokenizer.from_pretrained(tok_src, local_files_only=True)
+        if self.dataset.sparse_mode == "learned":
+            full_model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
+                self.base_model_path, local_files_only=True
+            )
+        else:
+            base_cfg = AutoConfig.from_pretrained(tok_src, local_files_only=True)
+            cfg = BagOfTokensSpamConfig(
+                vocab_size=self.dataset.vocab_size,
+                sparse_mode=self.dataset.sparse_mode,
+                invalid_token_ids=collect_invalid_token_ids(tok, base_cfg),
+            )
+            full_model = BagOfTokensSpamModel(cfg)
         full_model.spam_head.load_state_dict(
             {k: v.detach().cpu() for k, v in base_head.state_dict().items()}
         )
         full_model.save_pretrained(args.output_dir)
+        tok.save_pretrained(args.output_dir)
         print(f"Saved merged spam model to {args.output_dir}", flush=True)
-
-    def on_log(self, args, state, control, logs=None, model=None, **kwargs):
-        if (
-            logs is None
-            or "loss" not in logs
-            or model is None
-            or (not self.dataset.eval_cache)
-            or (not state.is_world_process_zero)
-        ):
-            return
-        base_head = model.module if hasattr(model, "module") else model
-        y_true, p_spam = _eval_confusion_matrix(
-            base_head, self.dataset.eval_cache, self.dataset.vocab_size
-        )
-        logs["eval_cm"] = _format_cm_line(y_true, p_spam, 0.5)
 
 
 def main() -> None:
@@ -251,17 +280,33 @@ def main() -> None:
     parser.add_argument(
         "--logging-steps",
         type=int,
-        default=1,
-        help="Log training metrics every N optimizer steps (default: 1)",
+        default=10,
+        help="Log training metrics every N optimizer steps (default: 10)",
     )
+    parser.add_argument("--l1", type=float, default=0.0)
+    parser.add_argument("--ham-weight", type=float, default=10.0)
     cli_args = parser.parse_args()
     assert cli_args.grad_accum >= 1, "--grad-accum must be >= 1"
+    assert cli_args.batch_size >= 1, "--batch-size must be >= 1"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available():
         torch.cuda.init()
     dataset = StdinCachedIterableDataset(seed=42)
     vocab_size = dataset.vocab_size
     spam_head = nn.Linear(vocab_size, 2, bias=True).to(device)
+    with torch.no_grad():
+        spam_head.weight.normal_(mean=0.0, std=0.02)
+        spam_head.bias.zero_()
+    if dataset.sparse_mode == "learned":
+        st_path = os.path.join(cli_args.base_model, "model.safetensors")
+        if os.path.isfile(st_path):
+            from safetensors.torch import load_file
+
+            sd = load_file(st_path, device=str(device))
+            if "spam_head.weight" in sd and "spam_head.bias" in sd:
+                with torch.no_grad():
+                    spam_head.weight.copy_(sd["spam_head.weight"])
+                    spam_head.bias.copy_(sd["spam_head.bias"])
     print(
         f"Streaming {len(dataset)} sparse records from stdin (vocab_size={vocab_size}, batch_size={cli_args.batch_size}, grad_accum={cli_args.grad_accum})...",
         flush=True,
@@ -290,6 +335,8 @@ def main() -> None:
         train_dataset=dataset,
         data_collator=StdinDenseCollator(vocab_size),
         callbacks=[EpochAndSaveCallback(cli_args.base_model, dataset)],
+        l1=cli_args.l1,
+        ham_weight=cli_args.ham_weight,
     )
     trainer.train()
     print("\nRepeatedly misclassified samples:", flush=True)

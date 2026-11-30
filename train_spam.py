@@ -1,13 +1,28 @@
 import argparse
 import os
+import sys
 from collections import Counter
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 import torch
-from transformers import AutoTokenizer, Trainer, TrainerCallback, TrainingArguments
+from transformers import (
+    AutoConfig,
+    AutoTokenizer,
+    PreTrainedModel,
+    Trainer,
+    TrainerCallback,
+    TrainingArguments,
+)
 
 from email_normalization import normalize_email, sample_balanced_dirs, seen_exceptions
-from model_definition import SPARSE_MODES, ModernBertWithSparseAndSpamHeadModel
+from metrics_support import format_cm_line, format_margin_summary, format_margin_tails
+from model_definition import (
+    SPARSE_MODES,
+    BagOfTokensSpamConfig,
+    BagOfTokensSpamModel,
+    ModernBertWithSparseAndSpamHeadModel,
+    collect_invalid_token_ids,
+)
 
 
 class SpamCollator:
@@ -50,9 +65,11 @@ class SpamCollator:
 
 
 class SpamTrainer(Trainer):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, l1=0.0, ham_weight=10.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.misclassified = Counter()
+        self.l1 = float(l1)
+        self.ham_weight = float(ham_weight)
 
     def compute_loss(
         self, model, inputs, num_items_in_batch=None, return_outputs=False
@@ -64,7 +81,16 @@ class SpamTrainer(Trainer):
             attention_mask=inputs["attention_mask"].to(device),
         )
         logits = outputs["spam_logits"]
-        loss = torch.nn.functional.cross_entropy(logits, labels)
+        cw = (
+            torch.tensor([self.ham_weight, 1.0], device=device, dtype=logits.dtype)
+            if self.ham_weight != 1.0
+            else None
+        )
+        loss = torch.nn.functional.cross_entropy(logits, labels, weight=cw)
+        if self.l1 > 0.0:
+            base_m = model.module if hasattr(model, "module") else model
+            active_cols = (outputs["embeddings"] != 0).any(dim=0)
+            loss = loss + self.l1 * base_m.spam_head.weight[:, active_cols].abs().sum()
         with torch.no_grad():
             for (mid, path), pred, label in zip(
                 inputs["meta"], logits.argmax(dim=-1), labels
@@ -73,16 +99,28 @@ class SpamTrainer(Trainer):
                     self.misclassified[mid, path] += 1
         return (loss, outputs) if return_outputs else loss
 
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        model.eval()
+        with self.compute_loss_context_manager():
+            loss = self.compute_loss(
+                model, inputs, num_items_in_batch=num_items_in_batch
+            )
+        if self.args.n_gpu > 1:
+            loss = loss.mean()
+        self.accelerator.backward(loss)
+        return loss.detach() / self.args.gradient_accumulation_steps
+
 
 def _eval_local_cm(
-    model: ModernBertWithSparseAndSpamHeadModel,
+    model: PreTrainedModel,
     collator: SpamCollator,
     eval_items: list[dict],
     batch_size: int = 32,
-) -> tuple[list[int], list[float]]:
+) -> tuple[list[int], list[float], list[float]]:
     device = next(model.parameters()).device
     y_true: list[int] = []
     p_spam: list[float] = []
+    margins: list[float] = []
     was_training = model.training
     model.eval()
     with torch.inference_mode():
@@ -92,27 +130,14 @@ def _eval_local_cm(
                 input_ids=batch["input_ids"].to(device),
                 attention_mask=batch["attention_mask"].to(device),
             )
+            logits = out["spam_logits"].float().cpu()
             probs = out["spam_probs"].select(dim=-1, index=1).float().cpu().tolist()
             p_spam.extend(probs)
             y_true.extend(batch["labels"].tolist())
+            margins.extend((logits[:, 1] - logits[:, 0]).tolist())
     if was_training:
         model.train()
-    return (y_true, p_spam)
-
-
-def _format_cm_line(
-    y_true: list[int], p_spam: list[float], threshold: float = 0.5
-) -> str:
-    tp = sum((1 for yt, ps in zip(y_true, p_spam) if ps >= threshold and yt == 1))
-    tn = sum((1 for yt, ps in zip(y_true, p_spam) if ps < threshold and yt == 0))
-    fp = sum((1 for yt, ps in zip(y_true, p_spam) if ps >= threshold and yt == 0))
-    fn = sum((1 for yt, ps in zip(y_true, p_spam) if ps < threshold and yt == 1))
-    acc = (tp + tn) / max(len(y_true), 1)
-    prec = tp / (tp + fp) if tp + fp > 0 else 0.0
-    rec = tp / (tp + fn) if tp + fn > 0 else 0.0
-    f1 = 2 * prec * rec / (prec + rec) if prec + rec > 0 else 0.0
-    fpr = fp / (fp + tn) if fp + tn > 0 else 0.0
-    return f"th={threshold:4.2f} acc={acc:.4f} prec={prec:.4f} rec={rec:.4f} f1={f1:.4f} fpr={fpr:.4f} | CM[TP={tp} FP={fp} TN={tn} FN={fn}]"
+    return (y_true, p_spam, margins)
 
 
 class EpochProgressCallback(TrainerCallback):
@@ -128,28 +153,40 @@ class EpochProgressCallback(TrainerCallback):
         msg = f"[Epoch {ep}/{int(args.num_train_epochs)}] step={state.global_step}/{state.max_steps}"
         if self.eval_items and model is not None:
             base_model = model.module if hasattr(model, "module") else model
-            y_true, p_spam = _eval_local_cm(
+            y_true, p_spam, margins = _eval_local_cm(
                 base_model, self.collator, self.eval_items, self.batch_size
             )
-            msg += " | EVAL " + _format_cm_line(y_true, p_spam, 0.5)
+            msg += (
+                " | EVAL "
+                + format_cm_line(y_true, p_spam, 0.5)
+                + " | "
+                + format_margin_summary(y_true, margins)
+            )
         print(msg, flush=True)
 
     def on_train_end(self, args, state, control, model=None, **kwargs):
         if not self.eval_items or model is None:
             return
         base_model = model.module if hasattr(model, "module") else model
-        y_true, p_spam = _eval_local_cm(
+        y_true, p_spam, margins = _eval_local_cm(
             base_model, self.collator, self.eval_items, self.batch_size
         )
         print(
             f"\n=== Held-Out Eval Confusion Matrix Sweep (n={len(y_true)}) ===",
             flush=True,
         )
-        for th in (0.1, 0.2, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 0.99):
-            print(_format_cm_line(y_true, p_spam, th), flush=True)
+        for th in (0.1, 0.2, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99, 0.995, 0.999):
+            print(format_cm_line(y_true, p_spam, th), flush=True)
+        print("=== Pre-Softmax Logit Margin (logit_spam - logit_ham) ===", flush=True)
+        for line in format_margin_tails(y_true, margins):
+            print(line, flush=True)
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description="Train sparse spam classifier.")
     parser.add_argument(
         "--model",
@@ -166,13 +203,19 @@ def main():
         default=None,
         help="Max total emails sampled evenly across all ham/spam dirs",
     )
-    parser.add_argument("--epochs", type=int, default=3)
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument(
         "--grad-accum", type=int, default=1, help="Gradient accumulation steps"
     )
     parser.add_argument("--lr", type=float, default=0.005)
     parser.add_argument("--output-dir", type=str, default="./checkpoints-spam")
+    parser.add_argument(
+        "--logging-steps",
+        type=int,
+        default=10,
+        help="Log training metrics every N optimizer steps (default: 10)",
+    )
     parser.add_argument(
         "--max-length",
         type=int,
@@ -194,18 +237,34 @@ def main():
     parser.add_argument(
         "--sparse-mode", type=str, choices=list(SPARSE_MODES), default="learned"
     )
+    parser.add_argument("--l1", type=float, default=0.0)
+    parser.add_argument("--ham-weight", type=float, default=10.0)
     cli_args = parser.parse_args()
     assert cli_args.batch_size >= 1, "--batch-size must be >= 1"
     assert cli_args.grad_accum >= 1, "--grad-accum must be >= 1"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tok_src = (
+        cli_args.base_model
+        if os.path.isfile(os.path.join(cli_args.base_model, "tokenizer.json"))
+        else "models/ettin-encoder-17m"
+    )
     tokenizer = AutoTokenizer.from_pretrained(
-        "models/ettin-encoder-17m", local_files_only=True, use_fast=True
+        tok_src, local_files_only=True, use_fast=True
     )
-    assert tokenizer.is_fast, "Expected fast tokenizer for ettin-encoder-17m"
-    model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
-        cli_args.base_model, local_files_only=True, sparse_mode=cli_args.sparse_mode
-    )
-    model.setup_for_spam_training().to(device)
+    assert tokenizer.is_fast, f"Expected fast tokenizer for {tok_src}"
+    if cli_args.sparse_mode == "learned":
+        model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
+            cli_args.base_model, local_files_only=True
+        )
+        model.setup_for_spam_training().to(device)
+    else:
+        base_cfg = AutoConfig.from_pretrained(tok_src, local_files_only=True)
+        cfg = BagOfTokensSpamConfig(
+            vocab_size=int(base_cfg.vocab_size),
+            sparse_mode=cli_args.sparse_mode,
+            invalid_token_ids=collect_invalid_token_ids(tokenizer, base_cfg),
+        )
+        model = BagOfTokensSpamModel(cfg).to(device)
     ham_dirs = cli_args.ham or ["./maildir/ham"]
     spam_dirs = cli_args.spam or ["./maildir/spam"]
     assert cli_args.eval_ratio >= 0.0, "--eval-ratio must be >= 0.0"
@@ -243,12 +302,15 @@ def main():
         learning_rate=cli_args.lr,
         lr_scheduler_type="cosine",
         warmup_steps=0.05,
-        logging_steps=10,
+        logging_steps=cli_args.logging_steps,
         logging_first_step=True,
         save_strategy="epoch",
         remove_unused_columns=False,
         dataloader_num_workers=0,
         report_to="none",
+        dataloader_pin_memory=torch.cuda.is_available(),
+        save_total_limit=1,
+        save_only_model=True,
     )
     trainer = SpamTrainer(
         model=model,
@@ -262,8 +324,12 @@ def main():
                 cli_args.batch_size,
             )
         ],
+        l1=cli_args.l1,
+        ham_weight=cli_args.ham_weight,
     )
     trainer.train()
+    model.save_pretrained(cli_args.output_dir)
+    tokenizer.save_pretrained(cli_args.output_dir)
     print(
         "\nRepeatedly misclassified emails (likely mislabeled or hard outliers):",
         flush=True,
