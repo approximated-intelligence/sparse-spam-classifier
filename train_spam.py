@@ -239,6 +239,13 @@ def main():
     )
     parser.add_argument("--l1", type=float, default=0.0)
     parser.add_argument("--ham-weight", type=float, default=10.0)
+    parser.add_argument(
+        "--bias",
+        type=str,
+        choices=("true", "false"),
+        default="true",
+        help="Enable or disable bias term on spam_head (default: true)",
+    )
     cli_args = parser.parse_args()
     assert cli_args.batch_size >= 1, "--batch-size must be >= 1"
     assert cli_args.grad_accum >= 1, "--grad-accum must be >= 1"
@@ -256,6 +263,15 @@ def main():
         model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
             cli_args.base_model, local_files_only=True
         )
+        model.config.spam_bias = cli_args.bias == "true"
+        if cli_args.bias == "false":
+            model.spam_head = torch.nn.Linear(
+                model.config.vocab_size,
+                2,
+                bias=False,
+                device=model.activation_head.weight.device,
+            )
+            model.post_init()
         model.setup_for_spam_training().to(device)
     else:
         base_cfg = AutoConfig.from_pretrained(tok_src, local_files_only=True)
@@ -263,6 +279,7 @@ def main():
             vocab_size=int(base_cfg.vocab_size),
             sparse_mode=cli_args.sparse_mode,
             invalid_token_ids=collect_invalid_token_ids(tokenizer, base_cfg),
+            spam_bias=cli_args.bias == "true",
         )
         model = BagOfTokensSpamModel(cfg).to(device)
     ham_dirs = cli_args.ham or ["./maildir/ham"]

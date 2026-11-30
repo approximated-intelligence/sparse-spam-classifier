@@ -235,16 +235,26 @@ class EpochAndSaveCallback(TrainerCallback):
             else "models/ettin-encoder-17m"
         )
         tok = AutoTokenizer.from_pretrained(tok_src, local_files_only=True)
+        has_bias = base_head.bias is not None
         if self.dataset.sparse_mode == "learned":
             full_model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
                 self.base_model_path, local_files_only=True
             )
+            full_model.config.spam_bias = has_bias
+            if not has_bias:
+                full_model.spam_head = nn.Linear(
+                    full_model.config.vocab_size,
+                    2,
+                    bias=False,
+                    device=full_model.activation_head.weight.device,
+                )
         else:
             base_cfg = AutoConfig.from_pretrained(tok_src, local_files_only=True)
             cfg = BagOfTokensSpamConfig(
                 vocab_size=self.dataset.vocab_size,
                 sparse_mode=self.dataset.sparse_mode,
                 invalid_token_ids=collect_invalid_token_ids(tok, base_cfg),
+                spam_bias=has_bias,
             )
             full_model = BagOfTokensSpamModel(cfg)
         full_model.spam_head.load_state_dict(
@@ -285,6 +295,13 @@ def main() -> None:
     )
     parser.add_argument("--l1", type=float, default=0.0)
     parser.add_argument("--ham-weight", type=float, default=10.0)
+    parser.add_argument(
+        "--bias",
+        type=str,
+        choices=("true", "false"),
+        default="true",
+        help="Enable or disable bias term on spam_head (default: true)",
+    )
     cli_args = parser.parse_args()
     assert cli_args.grad_accum >= 1, "--grad-accum must be >= 1"
     assert cli_args.batch_size >= 1, "--batch-size must be >= 1"
@@ -293,20 +310,22 @@ def main() -> None:
         torch.cuda.init()
     dataset = StdinCachedIterableDataset(seed=42)
     vocab_size = dataset.vocab_size
-    spam_head = nn.Linear(vocab_size, 2, bias=True).to(device)
+    spam_head = nn.Linear(vocab_size, 2, bias=cli_args.bias == "true").to(device)
     with torch.no_grad():
         spam_head.weight.normal_(mean=0.0, std=0.02)
-        spam_head.bias.zero_()
+        if spam_head.bias is not None:
+            spam_head.bias.zero_()
     if dataset.sparse_mode == "learned":
         st_path = os.path.join(cli_args.base_model, "model.safetensors")
         if os.path.isfile(st_path):
             from safetensors.torch import load_file
 
             sd = load_file(st_path, device=str(device))
-            if "spam_head.weight" in sd and "spam_head.bias" in sd:
+            if "spam_head.weight" in sd:
                 with torch.no_grad():
                     spam_head.weight.copy_(sd["spam_head.weight"])
-                    spam_head.bias.copy_(sd["spam_head.bias"])
+                    if spam_head.bias is not None and "spam_head.bias" in sd:
+                        spam_head.bias.copy_(sd["spam_head.bias"])
     print(
         f"Streaming {len(dataset)} sparse records from stdin (vocab_size={vocab_size}, batch_size={cli_args.batch_size}, grad_accum={cli_args.grad_accum})...",
         flush=True,
