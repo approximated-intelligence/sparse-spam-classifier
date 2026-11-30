@@ -89,6 +89,8 @@ def _decode_payload(payload: bytes | None, declared_charset: str | None) -> str:
 def normalize_email(raw_bytes: bytes) -> tuple[str, str]:
     msg = BytesParser(policy=policy.default).parsebytes(raw_bytes)
     mid = " ".join(str(msg.get("message-id", "")).split()) or "<no-message-id>"
+
+    # 1. Filtered, unfolded headers (equivalent to formail -cz -X ...)
     headers = []
     for key in KEEP_HEADERS:
         for val in msg.get_all(key, []):
@@ -98,8 +100,6 @@ def normalize_email(raw_bytes: bytes) -> tuple[str, str]:
                 clean_val = " ".join(repr(val).split())
             if clean_val:
                 headers.append(f"{key}: {clean_val}")
-
-    # 1. Filtered, unfolded headers (equivalent to formail -cz -X ...)
 
     # 2. Decode both text/plain and text/html parts into one string
     bodies = []
