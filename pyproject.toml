@@ -14,8 +14,6 @@ dependencies = [
     "huggingface-hub>=0.34.4",
     "isort>=6.0.1",
     "pyarrow>=22.0.0",
-    "rerank-client-async",
-    "rerank-client-sync",
 ]
 
 [project.optional-dependencies]
@@ -31,8 +29,6 @@ conflicts = [
 ]
 
 [tool.uv.sources]
-rerank-client-sync = { path = "rerank_client_sync", editable = true }
-rerank-client-async = { path = "rerank_client_async", editable = true }
 torch = [
     { index = "pytorch-cpu", extra = "cpu" },
     { index = "pytorch-cuda", extra = "cuda" },
