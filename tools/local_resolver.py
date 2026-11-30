@@ -28,6 +28,12 @@ def main() -> None:
         default="-",
         help="Training output log file (or '-' for stdin)",
     )
+    parser.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Skip the first N balanced records (default: 0)",
+    )
     args = parser.parse_args()
 
     manifest: dict[int, tuple[str, str, str]] = {}
@@ -46,6 +52,7 @@ def main() -> None:
             args.spam or ["./maildir/spam"],
             args.limit,
             seed=42,
+            offset=args.offset,
         )
 
     fh = (
