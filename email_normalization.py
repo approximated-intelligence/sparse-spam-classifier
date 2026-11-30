@@ -454,38 +454,6 @@ def _inspect_zip_bytes(data: bytes, signals: set[str]) -> None:
         pass
 
 
-DOUBLE_EXT_RE = re.compile(
-    "\\.(?:pdf|docx?|xlsx?|pptx?|txt|rtf|csv|jpe?g|png|gif|zip|rar)\\.(?:html?|svg|exe|scr|bat|cmd|com|js|vbs|wsf|hta|lnk|iso|img|ps1|jar|msi)$",
-    re.I,
-)
-
-
-def _check_filename_signals(ctype: str, fname: str, signals: set[str]) -> None:
-    if not fname:
-        return
-    clean_name = fname.strip()
-    if DOUBLE_EXT_RE.search(clean_name):
-        signals.add("double-ext")
-    guessed, _ = mimetypes.guess_type(clean_name)
-    if guessed and ctype and (ctype != "application/octet-stream"):
-        main_decl, sub_decl = ctype.split("/", 1)
-        main_guess, sub_guess = guessed.split("/", 1)
-        if main_decl != main_guess and (
-            not {ctype, guessed} <= {"application/xml", "text/xml"}
-        ):
-            signals.add("mime-ext-mismatch")
-        elif (
-            main_decl == "application"
-            and sub_decl != sub_guess
-            and (sub_guess in ("pdf", "zip"))
-        ):
-            signals.add("mime-ext-mismatch")
-
-
-EXT_FORM_RE = re.compile(
-    "<(?:form|button|input)\\b[^>]*\\b(?:action|formaction)\\s*=\\s*[\\x22\\x27]?(?:https?:)?//",
-    re.I,
-)
 TIER1_SIGNAL_ORDER = (
     "zw-chars",
     "homoglyph",
