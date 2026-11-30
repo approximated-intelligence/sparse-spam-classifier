@@ -6,7 +6,7 @@ import argparse
 import re
 import sys
 
-SAMPLE_RE = re.compile(r"sample#(\d+)")
+SAMPLE_RE = re.compile("sample#(\\d+)")
 
 
 def main() -> None:
@@ -35,14 +35,13 @@ def main() -> None:
         help="Skip the first N balanced records (default: 0)",
     )
     args = parser.parse_args()
-
     manifest: dict[int, tuple[str, str, str]] = {}
     if args.manifest:
         with open(args.manifest, "r", encoding="utf-8") as f:
             for line in f:
                 parts = line.rstrip("\n").split("\t")
-                if len(parts) >= 4:
-                    manifest[int(parts[0])] = (parts[1], parts[2], parts[3])
+                if len(parts) >= 5:
+                    manifest[int(parts[0])] = (parts[2], parts[3], parts[4])
         records = None
     else:
         from email_normalization import normalize_email, sample_balanced_dirs
@@ -54,7 +53,6 @@ def main() -> None:
             seed=42,
             offset=args.offset,
         )
-
     fh = (
         sys.stdin
         if args.log_file == "-"

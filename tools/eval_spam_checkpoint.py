@@ -8,10 +8,9 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoModel, AutoTokenizer, PreTrainedModel
 
 from email_normalization import normalize_email, sample_balanced_dirs
-from model_definition import ModernBertWithSparseAndSpamHeadModel
 
 
 def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
@@ -28,7 +27,7 @@ def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
 
 
 def score_items(
-    model: ModernBertWithSparseAndSpamHeadModel,
+    model: PreTrainedModel,
     tokenizer,
     items: list[dict],
     batch_size: int = 32,
@@ -135,16 +134,14 @@ def main() -> None:
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--top-errors", type=int, default=15)
-    parser.add_argument("--tokenizer", type=str, default="models/ettin-encoder-17m")
+    parser.add_argument("--tokenizer", type=str, default=None)
     args = parser.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(
-        args.tokenizer, local_files_only=True, use_fast=True
+        args.tokenizer or args.checkpoint, local_files_only=True, use_fast=True
     )
     assert tokenizer.is_fast, f"Expected fast tokenizer for {args.tokenizer}"
-    model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
-        args.checkpoint, local_files_only=True
-    ).to(device)
+    model = AutoModel.from_pretrained(args.checkpoint, local_files_only=True).to(device)
     model.eval()
     items = sample_balanced_dirs(
         args.ham or ["./maildir/ham"],

@@ -10,14 +10,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoModel, AutoTokenizer, PreTrainedModel
 
 from email_normalization import load_maildir, normalize_email
-from model_definition import ModernBertWithSparseAndSpamHeadModel
 
 
 def score_texts(
-    model: ModernBertWithSparseAndSpamHeadModel,
+    model: PreTrainedModel,
     tokenizer,
     texts: list[str],
     batch_size: int = 32,
@@ -45,10 +44,7 @@ def score_texts(
 
 
 def explain_email(
-    model: ModernBertWithSparseAndSpamHeadModel,
-    tokenizer,
-    emb: torch.Tensor,
-    top_k: int = 10,
+    model: PreTrainedModel, tokenizer, emb: torch.Tensor, top_k: int = 10
 ) -> tuple[list[tuple[str, float, float]], list[tuple[str, float, float]]]:
     """
     Compute each active token's contribution to (spam_logit - ham_logit).
@@ -84,7 +80,7 @@ def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
 
 
 def evaluate_maildir(
-    model: ModernBertWithSparseAndSpamHeadModel,
+    model: PreTrainedModel,
     tokenizer,
     ham_dirs: list[str],
     spam_dirs: list[str],
@@ -163,7 +159,7 @@ def evaluate_maildir(
 
 
 def inspect_files(
-    model: ModernBertWithSparseAndSpamHeadModel,
+    model: PreTrainedModel,
     tokenizer,
     file_paths: list[str],
     threshold: float = 0.5,
@@ -207,10 +203,7 @@ def main() -> None:
         help="Path to saved spam checkpoint (e.g. ./checkpoints-spam/checkpoint-450)",
     )
     parser.add_argument(
-        "--tokenizer",
-        type=str,
-        default="models/ettin-encoder-17m",
-        help="Path to tokenizer directory",
+        "--tokenizer", type=str, default=None, help="Path to tokenizer directory"
     )
     parser.add_argument("--ham", type=str, action="append", default=None)
     parser.add_argument("--spam", type=str, action="append", default=None)
@@ -235,11 +228,9 @@ def main() -> None:
     args = parser.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(
-        args.tokenizer, local_files_only=True, use_fast=True
+        args.tokenizer or args.checkpoint, local_files_only=True, use_fast=True
     )
-    model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
-        args.checkpoint, local_files_only=True
-    ).to(device)
+    model = AutoModel.from_pretrained(args.checkpoint, local_files_only=True).to(device)
     model.eval()
     if args.file:
         inspect_files(
