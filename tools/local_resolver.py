@@ -2,8 +2,6 @@ import argparse
 import re
 import sys
 
-from train_spam import normalize_email, sample_balanced_dirs
-
 SAMPLE_RE = re.compile(r"sample#(\d+)")
 
 
@@ -37,6 +35,8 @@ def main() -> None:
                     manifest[int(parts[0])] = (parts[1], parts[2], parts[3])
         records = None
     else:
+        from train_spam import normalize_email, sample_balanced_dirs
+
         records = sample_balanced_dirs(
             args.ham or ["./maildir/ham"],
             args.spam or ["./maildir/spam"],
