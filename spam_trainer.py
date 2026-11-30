@@ -280,23 +280,34 @@ class EpochProgressCallback(TrainerCallback):
 
 
 def main():
-    checkpoint_dir = "./checkpoints-mmarco/checkpoint-100000"
-    ham_dir = "./maildir/ham"
-    spam_dir = "./maildir/spam"
-
+    parser = argparse.ArgumentParser(description="Train sparse spam classifier.")
+    parser.add_argument(
+        "--model", type=str, default="./checkpoints-mmarco/checkpoint-100000"
+    )
+    parser.add_argument("--ham", type=str, action="append", default=None)
+    parser.add_argument("--spam", type=str, action="append", default=None)
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Max total emails sampled evenly across all ham/spam dirs",
+    )
+    cli_args = parser.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(
         "models/ettin-encoder-17m", local_files_only=True, use_fast=True
     )
+    assert tokenizer.is_fast, "Expected fast tokenizer for ettin-encoder-17m"
     model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
-        checkpoint_dir, local_files_only=True
+        cli_args.model, local_files_only=True
     )
     model.setup_for_spam_training().to(device)
-
-    dataset = Dataset.from_list(
-        load_maildir(ham_dir, 0) + load_maildir(spam_dir, 1)
-    ).shuffle(seed=42)
-
+    ham_dirs = cli_args.ham or ["./maildir/ham"]
+    spam_dirs = cli_args.spam or ["./maildir/spam"]
+    dataset = _sample_balanced_dirs(ham_dirs, spam_dirs, cli_args.limit, seed=42)
+    n_ham = sum((1 for x in dataset if x["label"] == 0))
+    n_spam = len(dataset) - n_ham
+    print(f"Sampled {len(dataset)} emails (ham={n_ham}, spam={n_spam}).", flush=True)
     args = TrainingArguments(
         output_dir="./checkpoints-spam",
         num_train_epochs=3,
