@@ -9,7 +9,7 @@ import torch
 from transformers import AutoTokenizer
 
 from model_definition import ModernBertWithSparseAndSpamHeadModel
-from spam_trainer import load_maildir, normalize_email
+from train_spam import load_maildir, normalize_email
 
 
 def score_texts(
