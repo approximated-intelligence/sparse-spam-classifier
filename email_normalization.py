@@ -712,45 +712,39 @@ def load_maildir(path: str, label: int) -> list[dict]:
 
 
 def sample_balanced_dirs(
-    ham_dirs: list[str], spam_dirs: list[str], limit: int | None, seed: int = 42
+    ham_dirs: list[str],
+    spam_dirs: list[str],
+    limit: int | None,
+    seed: int = 42,
+    offset: int = 0,
 ) -> list[dict]:
     rng = random.Random(seed)
 
-    def _draw_class(dirs: list[str], label: int, cap: int | None) -> list[dict]:
+    def _ordered_class(dirs: list[str], label: int) -> list[dict]:
         pools = [index_maildir(d, label) for d in dirs]
-        total_avail = sum(len(p) for p in pools)
-        if cap is None or cap >= total_avail:
-            items = [item for p in pools for item in p]
-            rng.shuffle(items)
-            return items
-        drawn: list[dict] = []
-        remaining = [list(p) for p in pools if p]
-        while remaining and len(drawn) < cap:
-            share = max(1, (cap - len(drawn)) // len(remaining))
-            next_remaining: list[list[dict]] = []
-            for pool in remaining:
-                take = min(share, len(pool), cap - len(drawn))
-                if take == len(pool):
-                    drawn.extend(pool)
-                elif take > 0:
-                    chosen = set(rng.sample(range(len(pool)), take))
-                    drawn.extend(pool[i] for i in chosen)
-                    next_remaining.append(
-                        [pool[i] for i in range(len(pool)) if i not in chosen]
-                    )
-            remaining = next_remaining
-        rng.shuffle(drawn)
-        return drawn
+        for p in pools:
+            rng.shuffle(p)
+        out: list[dict] = []
+        idx = 0
+        while True:
+            added = False
+            for p in pools:
+                if idx < len(p):
+                    out.append(p[idx])
+                    added = True
+            if not added:
+                break
+            idx += 1
+        return out
 
-    ham_cap = None if limit is None else limit // 2
-    spam_cap = None if limit is None else limit - ham_cap
-    ham_items = _draw_class(ham_dirs, 0, ham_cap)
-    spam_items = _draw_class(spam_dirs, 1, spam_cap)
-    if limit is not None and len(ham_items) + len(spam_items) < limit:
-        if len(ham_items) < ham_cap:
-            spam_items = _draw_class(spam_dirs, 1, limit - len(ham_items))
-        elif len(spam_items) < spam_cap:
-            ham_items = _draw_class(ham_dirs, 0, limit - len(spam_items))
-    combined = ham_items + spam_items
-    rng.shuffle(combined)
-    return combined
+    ham_all = _ordered_class(ham_dirs, 0)
+    spam_all = _ordered_class(spam_dirs, 1)
+    balanced: list[dict] = []
+    for i in range(max(len(ham_all), len(spam_all))):
+        if i < len(ham_all):
+            balanced.append(ham_all[i])
+        if i < len(spam_all):
+            balanced.append(spam_all[i])
+    sliced = balanced[offset : None if limit is None else offset + limit]
+    rng.shuffle(sliced)
+    return sliced
