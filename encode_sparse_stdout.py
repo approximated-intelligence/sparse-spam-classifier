@@ -1,7 +1,6 @@
 import os
 
 os.environ["HF_HUB_OFFLINE"] = "1"
-
 import argparse
 import struct
 import sys
@@ -33,24 +32,26 @@ def main() -> None:
         default=None,
         help="Optional local TSV path on mail host mapping sample index -> path and Message-ID",
     )
+    parser.add_argument(
+        "--macro-batch-size",
+        type=int,
+        default=128,
+        help="Streaming window size for length-sorted micro-batching (default: 128)",
+    )
     args = parser.parse_args()
-
     if args.threads is not None:
         torch.set_num_threads(args.threads)
-
     device = torch.device("cpu")
     tokenizer = AutoTokenizer.from_pretrained(
         "models/ettin-encoder-17m", local_files_only=True, use_fast=True
     )
     assert tokenizer.is_fast, "Expected fast tokenizer for ettin-encoder-17m"
-
     model = ModernBertWithSparseHeadModel.from_pretrained(
         args.model, local_files_only=True
     ).to(device)
     model.eval()
     vocab_size = int(model.config.vocab_size)
     assert vocab_size <= 65535, f"vocab_size {vocab_size} exceeds uint16 range"
-
     records = sample_balanced_dirs(
         args.ham or ["./maildir/ham"],
         args.spam or ["./maildir/spam"],
@@ -62,19 +63,17 @@ def main() -> None:
         file=sys.stderr,
         flush=True,
     )
-
     manifest_fh = open(args.manifest, "w", encoding="utf-8") if args.manifest else None
     out = sys.stdout.buffer
-    # Header: magic (4B), vocab_size (<I), num_records (<I)
     out.write(b"SPSF" + struct.pack("<II", vocab_size, len(records)))
     out.flush()
     t0 = time.monotonic()
-
     try:
-        for i in range(0, len(records), args.batch_size):
-            batch = records[i : i + args.batch_size]
-            texts = []
-            for offset, item in enumerate(batch):
+        window_size = max(args.batch_size, args.macro_batch_size)
+        for w_start in range(0, len(records), window_size):
+            window = records[w_start : w_start + window_size]
+            texts: list[str] = []
+            for offset, item in enumerate(window):
                 try:
                     with open(item["path"], "rb") as f:
                         mid, text = normalize_email(f.read())
@@ -84,48 +83,57 @@ def main() -> None:
                         file=sys.stderr,
                         flush=True,
                     )
-                    mid, text = "<error>", ""
+                    mid, text = ("<error>", "")
                 if manifest_fh is not None:
                     manifest_fh.write(
-                        f"{i + offset}\t{int(item['label'])}\t{item['path']}\t{mid}\n"
+                        f"{w_start + offset}\t{int(item['label'])}\t{item['path']}\t{mid}\n"
                     )
                 texts.append(text)
-
             if manifest_fh is not None:
                 manifest_fh.flush()
-
-            enc = tokenizer(
-                texts,
-                padding="longest",
-                truncation=True,
-                max_length=args.max_length,
-                pad_to_multiple_of=64,
-                return_tensors="pt",
-            ).to(device)
-
-            with torch.inference_mode():
-                embs = model(**enc)["embeddings"]
-
-            buf = bytearray()
-            for item, row in zip(batch, embs):
-                (nz,) = torch.nonzero(row > 0.0, as_tuple=True)
-                ids_bytes = nz.cpu().numpy().astype("<u2").tobytes()
-                vals_bytes = row[nz].float().cpu().numpy().astype("<f4").tobytes()
-                nnz = len(ids_bytes) // 2
-                # Record layout: label (uint8), nnz (uint16), ids (<u2[nnz]), vals (<f4[nnz])
-                buf.extend(struct.pack("<BH", int(item["label"]), nnz))
-                buf.extend(ids_bytes)
-                buf.extend(vals_bytes)
-
-            out.write(buf)
+            raw_ids = tokenizer(
+                texts, truncation=True, max_length=args.max_length, padding=False
+            )["input_ids"]
+            normed = sorted(
+                zip(range(len(window)), window, raw_ids), key=lambda r: len(r[-1])
+            )
+            ordered_out: list[bytes] = [b""] * len(window)
+            for b_start in range(0, len(normed), args.batch_size):
+                sub = normed[b_start : b_start + args.batch_size]
+                enc = tokenizer.pad(
+                    {"input_ids": [r[-1] for r in sub]},
+                    padding="longest",
+                    pad_to_multiple_of=64,
+                    return_tensors="pt",
+                ).to(device)
+                tok_lens = sorted(enc["attention_mask"].sum(dim=1).tolist())
+                padded_len = int(enc["input_ids"].shape[-1])
+                n_tok = len(tok_lens)
+                q50 = tok_lens[n_tok // 2] if n_tok else 0
+                q90 = tok_lens[min(n_tok - 1, int(n_tok * 0.9))] if n_tok else 0
+                q95 = tok_lens[min(n_tok - 1, int(n_tok * 0.95))] if n_tok else 0
+                print(
+                    f"Batch tokens: seq_len={padded_len} min={min(tok_lens)} p50={q50} avg={sum(tok_lens) / max(n_tok, 1):.0f} p90={q90} p95={q95} max={max(tok_lens)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                with torch.inference_mode():
+                    embs = model(**enc)["embeddings"]
+                for (orig_off, item, _), row in zip(sub, embs):
+                    (nz,) = torch.nonzero(row > 0.0, as_tuple=True)
+                    ids_bytes = nz.cpu().numpy().astype("<u2").tobytes()
+                    vals_bytes = row[nz].float().cpu().numpy().astype("<f4").tobytes()
+                    ordered_out[orig_off] = (
+                        struct.pack("<BH", int(item["label"]), len(ids_bytes) // 2)
+                        + ids_bytes
+                        + vals_bytes
+                    )
+            out.write(b"".join(ordered_out))
             out.flush()
-
-            done = i + len(batch)
-            elapsed = max(1e-6, time.monotonic() - t0)
-            rate = done / elapsed
-            eta = (len(records) - done) / rate if rate > 0 else 0.0
+            done = w_start + len(window)
+            rate = done / max(1e-06, time.monotonic() - t0)
             print(
-                f"Encoded {done}/{len(records)} ({100.0 * done / len(records):.1f}%) | {rate:.1f} emails/s | ETA {eta:.0f}s",
+                f"Encoded {done}/{len(records)} ({100.0 * done / len(records):.1f}%) | {rate:.1f} emails/s | ETA {(len(records) - done) / max(rate, 1e-06):.0f}s",
                 file=sys.stderr,
                 flush=True,
             )
