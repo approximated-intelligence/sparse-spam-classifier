@@ -8,7 +8,7 @@ from email import policy
 from email.parser import BytesParser
 from urllib.parse import urlsplit
 
-from html_to_markdown import convert
+from html_to_markdown import InvalidInputError, convert
 
 seen_exceptions: set[str] = set()
 KEEP_HEADERS = (
@@ -62,13 +62,30 @@ HIDDEN_CSS_RE = re.compile(
 
 def _clean_val(val) -> str:
     try:
-        return " ".join(str(val).split())
+        raw = " ".join(str(val).split())
     except Exception:
-        return " ".join(repr(val).split())
+        raw = " ".join(repr(val).split())
+    return raw.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def _compress_separators(text: str) -> str:
     return SEPARATOR_RE.sub(lambda m: f"[SEP:{m.group(1)}x{len(m.group(0))}]", text)
+
+
+def _detect_utf16_or_32(payload: bytes) -> str | None:
+    if payload.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return "utf-32"
+    if payload.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    sample = payload[:2048]
+    if len(sample) >= 8 and sample.count(b"\x00") > len(sample) // 8:
+        even_nuls = sample[0::2].count(0)
+        odd_nuls = sample[1::2].count(0)
+        if odd_nuls > even_nuls * 3:
+            return "utf-16-le"
+        if even_nuls > odd_nuls * 3:
+            return "utf-16-be"
+    return None
 
 
 def _decode_payload(
@@ -84,6 +101,9 @@ def _decode_payload(
         candidates.append(cleaned)
         if cleaned.startswith("cp-"):
             candidates.append("cp" + cleaned[3:])
+    bom_enc = _detect_utf16_or_32(payload)
+    if bom_enc:
+        candidates.append(bom_enc)
     candidates.extend(["utf-8", "cp1252", "latin-1"])
     seen: set[str] = set()
     for enc in candidates:
@@ -91,7 +111,10 @@ def _decode_payload(
             continue
         seen.add(enc)
         try:
-            return (payload.decode(enc, errors="strict"), enc)
+            text = payload.decode(enc, errors="strict")
+            if "\x00" in text and enc in ("cp1252", "latin-1"):
+                continue
+            return (text, enc)
         except LookupError, UnicodeDecodeError:
             continue
     return (payload.decode("latin-1", errors="replace"), "latin-1-replace")
@@ -272,9 +295,14 @@ def _extract_html_meta(raw_html: str) -> list[str]:
     return lines
 
 
-def html_to_markdown(raw_html: str) -> str:
+def html_to_markdown(raw_html: str, signals: set[str] | None = None) -> str:
     extra_meta = _extract_html_meta(raw_html)
-    text = convert(raw_html, visitor=_TrackingPixelVisitor()).content
+    try:
+        text = convert(raw_html, visitor=_TrackingPixelVisitor()).content
+    except InvalidInputError:
+        if signals is not None:
+            signals.add("corrupt-html")
+        return ""
     text = DATA_URI_RE.sub("data:\\1;base64", text)
     text = _compress_whitespace(text)
     if not extra_meta:
@@ -304,7 +332,7 @@ def _size_bucket(n_bytes: int) -> str:
 
 def _part_header_lines(part, path: str) -> list[str]:
     lines: list[str] = [path]
-    for raw_name, val in part.items():
+    for raw_name, val in _safe_header_items(part):
         if raw_name.lower() in PART_HEADERS_SET:
             cleaned = _clean_val(val)
             if cleaned:
@@ -344,7 +372,7 @@ def _flatten_parts(
         for idx, sub in enumerate(part.iter_parts(), start=1):
             sub_path = f"{path}.{idx}"
             sub_meta: list[str] = [sub_path]
-            for raw_name, val in sub.items():
+            for raw_name, val in _safe_header_items(sub):
                 low = raw_name.lower()
                 if (
                     low in ("from", "to", "subject", "date", "message-id")
@@ -408,6 +436,7 @@ def _flatten_parts(
 
 RFC2047_RE = re.compile("=\\?[^?]+\\?[bBqQ]\\?[^?]+\\?=")
 BIDI_RE = re.compile("[\\u202a-\\u202e\\u2066-\\u2069]")
+SURROGATE_RE = re.compile("[\\ud800-\\udfff]")
 ENTITY_OBF_RE = re.compile("(?:&#x?[0-9a-fA-F]+;){3,}")
 HTML_COMMENT_RE = re.compile("<!--(.*?)-->", re.S)
 DANGER_EXTS = (
@@ -453,6 +482,7 @@ def _inspect_zip_bytes(data: bytes, signals: set[str]) -> None:
 
 
 TIER1_SIGNAL_ORDER = (
+    "raw-8bit-header",
     "zw-chars",
     "homoglyph",
     "entity-obfuscation",
@@ -461,6 +491,7 @@ TIER1_SIGNAL_ORDER = (
     "zip-nested-danger",
     "encrypted-pdf",
     "pdf-active-content",
+    "corrupt-html",
 )
 PDF_ENCRYPT_RE = re.compile(b"/Encrypt\\b")
 PDF_ACTIVE_RE = re.compile(b"/(?:JavaScript|JS|Launch|RichMedia|EmbeddedFile)\\b")
@@ -475,11 +506,36 @@ def _inspect_pdf_bytes(data: bytes, signals: set[str]) -> None:
         signals.add("pdf-active-content")
 
 
+def _safe_header_get(msg, name: str, default: str = "") -> str:
+    try:
+        val = msg.get(name, default)
+        return default if val is None else str(val)
+    except Exception:
+        target = name.lower()
+        for k, raw_v in msg.raw_items():
+            if k.lower() == target:
+                return str(raw_v)
+        return default
+
+
+def _safe_header_items(msg) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for k, raw_v in msg.raw_items():
+        try:
+            val = str(msg.policy.header_fetch_parse(k, raw_v))
+        except Exception:
+            val = str(raw_v)
+        out.append((k, val))
+    return out
+
+
 def _collect_x_signals(
     raw_bytes: bytes, msg, md_cache: dict[int, tuple[str, str]] | None = None
 ) -> list[str]:
     signals: set[str] = set()
-    hdr_text = f"{_clean_val(msg.get('from', ''))} {_clean_val(msg.get('subject', ''))}"
+    if any((SURROGATE_RE.search(str(v)) for _, v in _safe_header_items(msg))):
+        signals.add("raw-8bit-header")
+    hdr_text = f"{_clean_val(_safe_header_get(msg, 'from', ''))} {_clean_val(_safe_header_get(msg, 'subject', ''))}"
     if _has_mixed_script_word(hdr_text):
         signals.add("homoglyph")
     for part in msg.walk():
@@ -487,7 +543,7 @@ def _collect_x_signals(
             continue
         ctype, cte = (
             part.get_content_type(),
-            _clean_val(part.get("content-transfer-encoding", "")).lower(),
+            _clean_val(_safe_header_get(part, "content-transfer-encoding", "")).lower(),
         )
         fname = (part.get_filename() or "").lower()
         payload = part.get_payload(decode=True)
@@ -517,7 +573,7 @@ def _collect_x_signals(
                     cleaned = ZERO_WIDTH_RE.sub("", content)
                     md_text = _compress_separators(
                         _compress_whitespace(
-                            html_to_markdown(cleaned).replace("\r", "").strip()
+                            html_to_markdown(cleaned, signals).replace("\r", "").strip()
                         )
                     )
                     md_cache[id(part)] = (md_text, actual)
@@ -558,11 +614,14 @@ def _wire_header_map(raw_bytes: bytes) -> dict[str, list[str]]:
 
 def normalize_email(raw_bytes: bytes) -> tuple[str, str]:
     msg = BytesParser(policy=policy.default).parsebytes(raw_bytes)
-    mid = _clean_val(msg.get("message-id", "")) or "<no-message-id>"
+    mid = _clean_val(_safe_header_get(msg, "message-id", "")) or "<no-message-id>"
     if (
         msg.get_content_type() == "text/plain"
         and (msg.get_content_charset() or "").lower() == "utf-8"
-        and (_clean_val(msg.get("content-transfer-encoding", "")).lower() == "8bit")
+        and (
+            _clean_val(_safe_header_get(msg, "content-transfer-encoding", "")).lower()
+            == "8bit"
+        )
     ):
         payload = msg.get_payload(decode=True)
         body = (
@@ -581,7 +640,7 @@ def normalize_email(raw_bytes: bytes) -> tuple[str, str]:
                 return (mid, (raw_hdrs.strip() + "\n\n" + body).strip())
     headers: list[str] = []
     wire_map = _wire_header_map(raw_bytes)
-    for raw_name, val in msg.items():
+    for raw_name, val in _safe_header_items(msg):
         low = raw_name.lower()
         if low in KEEP_HEADERS_SET and (not low.startswith("content-")):
             cleaned = _clean_val(val)
@@ -598,7 +657,8 @@ def normalize_email(raw_bytes: bytes) -> tuple[str, str]:
     part_blocks = _flatten_parts(msg, md_cache=md_cache)
     if x_sigs:
         part_blocks.insert(0, f"Generated Features: {' '.join(x_sigs)}")
-    return (mid, ("\n".join(headers) + "\n\n" + "\n\n".join(part_blocks)).strip())
+    out_text = ("\n".join(headers) + "\n\n" + "\n\n".join(part_blocks)).strip()
+    return (mid, out_text.encode("utf-8", errors="replace").decode("utf-8"))
 
 
 def index_maildir(path: str, label: int) -> list[dict]:
