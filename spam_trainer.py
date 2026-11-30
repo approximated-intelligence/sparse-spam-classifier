@@ -315,7 +315,8 @@ def main():
         learning_rate=1e-3,
         lr_scheduler_type="cosine",
         warmup_steps=150,
-        logging_steps=100,
+        logging_steps=10,
+        logging_first_step=True,
         save_strategy="epoch",
         remove_unused_columns=False,
         dataloader_num_workers=0,
@@ -328,6 +329,7 @@ def main():
         train_dataset=dataset,
         data_collator=lambda x: x,
         tokenizer=tokenizer,
+        callbacks=[EpochProgressCallback()],
     )
     trainer.train()
 
