@@ -277,6 +277,8 @@ class EpochProgressCallback(TrainerCallback):
             f"[Epoch {int(round(state.epoch))}/{int(args.num_train_epochs)}] step={state.global_step}/{state.max_steps}",
             flush=True,
         )
+
+
 def main():
     checkpoint_dir = "./checkpoints-mmarco/checkpoint-100000"
     ham_dir = "./maildir/ham"
@@ -318,7 +320,10 @@ def main():
     )
     trainer.train()
 
-    print("\nRepeatedly misclassified emails (likely mislabeled or hard outliers):", flush=True)
+    print(
+        "\nRepeatedly misclassified emails (likely mislabeled or hard outliers):",
+        flush=True,
+    )
     for (mid, path), count in trainer.misclassified.most_common():
         if count >= 2:
             print(f"{count} {path} {mid}", flush=True)
