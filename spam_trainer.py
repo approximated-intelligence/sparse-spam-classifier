@@ -293,26 +293,30 @@ def main():
         help="Max total emails sampled evenly across all ham/spam dirs",
     )
     cli_args = parser.parse_args()
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(
         "models/ettin-encoder-17m", local_files_only=True, use_fast=True
     )
     assert tokenizer.is_fast, "Expected fast tokenizer for ettin-encoder-17m"
+
     model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
         cli_args.model, local_files_only=True
     )
     model.setup_for_spam_training().to(device)
+
     ham_dirs = cli_args.ham or ["./maildir/ham"]
     spam_dirs = cli_args.spam or ["./maildir/spam"]
     dataset = _sample_balanced_dirs(ham_dirs, spam_dirs, cli_args.limit, seed=42)
     n_ham = sum((1 for x in dataset if x["label"] == 0))
     n_spam = len(dataset) - n_ham
     print(f"Sampled {len(dataset)} emails (ham={n_ham}, spam={n_spam}).", flush=True)
+
     args = TrainingArguments(
         output_dir="./checkpoints-spam",
         num_train_epochs=3,
         per_device_train_batch_size=32,
-        learning_rate=1e-3,
+        learning_rate=5e-3,
         lr_scheduler_type="cosine",
         warmup_steps=150,
         logging_steps=10,
