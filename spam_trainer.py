@@ -158,7 +158,7 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(
-        "models/ettin-encoder-17m", local_files_only=True
+        "models/ettin-encoder-17m", local_files_only=True, use_fast=True
     )
     model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
         checkpoint_dir, local_files_only=True
