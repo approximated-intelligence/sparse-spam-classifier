@@ -2,8 +2,6 @@
 
 Train a linear spam classification head (`spam_head`) over frozen sparse vocabulary embeddings (`ModernBertWithSparseHeadModel`) and lexical null-hypothesis baselines.
 
-<img alt="Sparse Spam Classifier" src="https://repository-images.githubusercontent.com/1478394330/d991bfcb-07cd-483e-bbba-2cf31634ab3a" style="width: 100%; height: auto;" />
-
 ## Installation
 
 ```bash
