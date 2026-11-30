@@ -1,3 +1,7 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import os
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -8,8 +12,8 @@ import numpy as np
 import torch
 from transformers import AutoTokenizer
 
+from email_normalization import load_maildir, normalize_email
 from model_definition import ModernBertWithSparseAndSpamHeadModel
-from train_spam import load_maildir, normalize_email
 
 
 def score_texts(

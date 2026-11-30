@@ -11,8 +11,8 @@ import numpy as np
 import torch
 from transformers import AutoTokenizer
 
+from email_normalization import normalize_email, sample_balanced_dirs
 from model_definition import ModernBertWithSparseHeadModel
-from train_spam import normalize_email, sample_balanced_dirs
 
 
 def main() -> None:
