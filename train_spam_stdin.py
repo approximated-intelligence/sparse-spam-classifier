@@ -39,9 +39,9 @@ class StdinCachedIterableDataset(IterableDataset):
         if magic != b"SPSF":
             raise RuntimeError(f"Invalid stream header: {magic!r}")
         stream_vocab, self.num_records = struct.unpack("<II", _read_exact(stream, 8))
-        assert (
-            stream_vocab == self.vocab_size
-        ), f"Vocab mismatch: {stream_vocab} != {self.vocab_size}"
+        assert stream_vocab == self.vocab_size, (
+            f"Vocab mismatch: {stream_vocab} != {self.vocab_size}"
+        )
         if self.num_records == 0:
             raise RuntimeError("No sparse records advertised on stdin.")
 

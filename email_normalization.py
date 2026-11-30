@@ -1,5 +1,4 @@
 import io
-import mimetypes
 import os
 import random
 import re
@@ -121,7 +120,6 @@ def _format_href(raw_href: str) -> str:
 
 
 class _TrackingPixelVisitor:
-
     def _get_attrs(self, ctx) -> dict[str, str]:
         attrs = getattr(ctx, "attributes", None)
         raw = attrs() if callable(attrs) else attrs or {}
@@ -512,7 +510,7 @@ def _collect_x_signals(
                 if ENTITY_OBF_RE.search(content):
                     signals.add("entity-obfuscation")
                 if any(
-                    (len(m.group(1)) > 200 for m in HTML_COMMENT_RE.finditer(content))
+                    len(m.group(1)) > 200 for m in HTML_COMMENT_RE.finditer(content)
                 ):
                     signals.add("large-comments")
                 if md_cache is not None:
@@ -660,7 +658,7 @@ def sample_balanced_dirs(
 
     def _draw_class(dirs: list[str], label: int, cap: int | None) -> list[dict]:
         pools = [index_maildir(d, label) for d in dirs]
-        total_avail = sum((len(p) for p in pools))
+        total_avail = sum(len(p) for p in pools)
         if cap is None or cap >= total_avail:
             items = [item for p in pools for item in p]
             rng.shuffle(items)
@@ -676,7 +674,7 @@ def sample_balanced_dirs(
                     drawn.extend(pool)
                 elif take > 0:
                     chosen = set(rng.sample(range(len(pool)), take))
-                    drawn.extend((pool[i] for i in chosen))
+                    drawn.extend(pool[i] for i in chosen)
                     next_remaining.append(
                         [pool[i] for i in range(len(pool)) if i not in chosen]
                     )

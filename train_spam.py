@@ -1,24 +1,12 @@
 import argparse
-import itertools
 import os
-import random
-import re
 from collections import Counter
-from email import policy
-from email.parser import BytesParser
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 import torch
 from transformers import AutoTokenizer, Trainer, TrainerCallback, TrainingArguments
 
-from datasets import Dataset
 from email_normalization import (
-    KEEP_HEADERS,
-    PART_HEADERS,
-    html_to_markdown,
-    html_to_text,
-    index_maildir,
-    load_maildir,
     normalize_email,
     sample_balanced_dirs,
 )
@@ -76,7 +64,6 @@ class SpamTrainer(Trainer):
 
 
 class EpochProgressCallback(TrainerCallback):
-
     def on_epoch_end(self, args, state, control, **kwargs):
         print(
             f"[Epoch {int(round(state.epoch))}/{int(args.num_train_epochs)}] step={state.global_step}/{state.max_steps}",
@@ -125,7 +112,7 @@ def main():
     ham_dirs = cli_args.ham or ["./maildir/ham"]
     spam_dirs = cli_args.spam or ["./maildir/spam"]
     dataset = sample_balanced_dirs(ham_dirs, spam_dirs, cli_args.limit, seed=42)
-    n_ham = sum((1 for x in dataset if x["label"] == 0))
+    n_ham = sum(1 for x in dataset if x["label"] == 0)
     n_spam = len(dataset) - n_ham
     print(
         f"Sampled {len(dataset)} emails (ham={n_ham}, spam={n_spam}, batch_size={cli_args.batch_size}, grad_accum={cli_args.grad_accum}).",
