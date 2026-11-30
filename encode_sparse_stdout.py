@@ -6,11 +6,16 @@ import struct
 import sys
 import time
 
+import numpy as np
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoConfig, AutoTokenizer
 
 from email_normalization import normalize_email, sample_balanced_dirs
-from model_definition import ModernBertWithSparseHeadModel
+from model_definition import (
+    SPARSE_MODE_TO_ID,
+    SPARSE_MODES,
+    ModernBertWithSparseHeadModel,
+)
 
 
 def main() -> None:
@@ -20,12 +25,14 @@ def main() -> None:
     parser.add_argument(
         "--model", type=str, default="./checkpoints-mmarco/checkpoint-100000"
     )
+    parser.add_argument(
+        "--sparse-mode", type=str, choices=list(SPARSE_MODES), default="learned"
+    )
     parser.add_argument("--ham", type=str, action="append", default=None)
     parser.add_argument("--spam", type=str, action="append", default=None)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--max-length", type=int, default=512)
-    parser.add_argument("--threads", type=int, default=None)
     parser.add_argument(
         "--manifest",
         type=str,
@@ -42,37 +49,84 @@ def main() -> None:
         "--offset",
         type=int,
         default=0,
-        help="Skip the first N balanced records (e.g. --offset 100000 for disjoint test split)",
+        help="Skip the first N balanced records (default: 0)",
+    )
+    parser.add_argument(
+        "--eval-ratio",
+        type=float,
+        default=0.1,
+        help="Fraction of additional disjoint balanced records streamed for eval (default: 0.10)",
     )
     args = parser.parse_args()
-    if args.threads is not None:
-        torch.set_num_threads(args.threads)
+    assert args.eval_ratio >= 0.0, "--eval-ratio must be >= 0.0"
     device = torch.device("cpu")
     tokenizer = AutoTokenizer.from_pretrained(
         "models/ettin-encoder-17m", local_files_only=True, use_fast=True
     )
     assert tokenizer.is_fast, "Expected fast tokenizer for ettin-encoder-17m"
-    model = ModernBertWithSparseHeadModel.from_pretrained(
-        args.model, local_files_only=True
-    ).to(device)
-    model.eval()
-    vocab_size = int(model.config.vocab_size)
+    if args.sparse_mode == "learned":
+        model = ModernBertWithSparseHeadModel.from_pretrained(
+            args.model, local_files_only=True
+        ).to(device)
+        model.eval()
+        vocab_size = int(model.config.vocab_size)
+        special_ids_arr = np.empty(0, dtype=np.int64)
+    else:
+        model = None
+        cfg = AutoConfig.from_pretrained(
+            "models/ettin-encoder-17m", local_files_only=True
+        )
+        vocab_size = int(cfg.vocab_size)
+        sids = set(tokenizer.all_special_ids) | {
+            int(getattr(cfg, a))
+            for a in (
+                "cls_token_id",
+                "sep_token_id",
+                "pad_token_id",
+                "bos_token_id",
+                "eos_token_id",
+            )
+            if getattr(cfg, a, None) is not None
+        }
+        special_ids_arr = np.array(sorted(sids), dtype=np.int64)
     assert vocab_size <= 65535, f"vocab_size {vocab_size} exceeds uint16 range"
-    records = sample_balanced_dirs(
-        args.ham or ["./maildir/ham"],
-        args.spam or ["./maildir/spam"],
-        args.limit,
-        seed=42,
-        offset=args.offset,
-    )
+    ham_dirs = args.ham or ["./maildir/ham"]
+    spam_dirs = args.spam or ["./maildir/spam"]
+    if args.limit is not None:
+        n_eval_req = int(round(args.limit * args.eval_ratio))
+        total_fetch = args.limit + n_eval_req
+        all_records = sample_balanced_dirs(
+            ham_dirs, spam_dirs, total_fetch, seed=42, offset=args.offset
+        )
+        train_records = all_records[: args.limit]
+        eval_records = all_records[args.limit :]
+    else:
+        all_records = sample_balanced_dirs(
+            ham_dirs, spam_dirs, None, seed=42, offset=args.offset
+        )
+        n_eval = int(
+            round(len(all_records) * args.eval_ratio / (1.0 + args.eval_ratio))
+        )
+        train_records = all_records[: len(all_records) - n_eval]
+        eval_records = all_records[len(all_records) - n_eval :]
+    records = eval_records + train_records
     print(
-        f"Encoding {len(records)} emails on CPU (threads={torch.get_num_threads()}, max_length={args.max_length})...",
+        f"Encoding {len(train_records)} train + {len(eval_records)} eval emails on CPU (threads={torch.get_num_threads()}, max_length={args.max_length})...",
         file=sys.stderr,
         flush=True,
     )
     manifest_fh = open(args.manifest, "w", encoding="utf-8") if args.manifest else None
     out = sys.stdout.buffer
-    out.write(b"SPSF" + struct.pack("<II", vocab_size, len(records)))
+    out.write(
+        b"SPSF"
+        + struct.pack(
+            "<BIII",
+            SPARSE_MODE_TO_ID[args.sparse_mode],
+            vocab_size,
+            len(train_records),
+            len(eval_records),
+        )
+    )
     out.flush()
     t0 = time.monotonic()
     try:
@@ -81,6 +135,8 @@ def main() -> None:
             window = records[w_start : w_start + window_size]
             texts: list[str] = []
             for offset, item in enumerate(window):
+                g_idx = w_start + offset
+                split = "eval" if g_idx < len(eval_records) else "train"
                 try:
                     with open(item["path"], "rb") as f:
                         mid, text = normalize_email(f.read())
@@ -93,18 +149,42 @@ def main() -> None:
                     mid, text = ("<error>", "")
                 if manifest_fh is not None:
                     manifest_fh.write(
-                        f"{w_start + offset}\t{int(item['label'])}\t{item['path']}\t{mid}\n"
+                        f"{g_idx}\t{split}\t{int(item['label'])}\t{item['path']}\t{mid}\n"
                     )
                 texts.append(text)
             if manifest_fh is not None:
                 manifest_fh.flush()
-            raw_ids = tokenizer(
-                texts, truncation=True, max_length=args.max_length, padding=False
-            )["input_ids"]
-            normed = sorted(
-                zip(range(len(window)), window, raw_ids), key=lambda r: len(r[-1])
-            )
-            ordered_out: list[bytes] = [b""] * len(window)
+            if args.sparse_mode != "learned":
+                ordered_out = []
+                for item, seq_ids in zip(window, raw_ids):
+                    arr = np.asarray(seq_ids, dtype=np.int64)
+                    if len(special_ids_arr) > 0 and len(arr) > 0:
+                        arr = arr[~np.isin(arr, special_ids_arr)]
+                    if len(arr) > 0:
+                        uids, cnts = np.unique(arr, return_counts=True)
+                        vals = (
+                            np.ones(len(uids), dtype="<f4")
+                            if args.sparse_mode == "binary"
+                            else (
+                                cnts.astype("<f4")
+                                if args.sparse_mode == "count"
+                                else np.log1p(cnts).astype("<f4")
+                            )
+                        )
+                        ib, vb = (uids.astype("<u2").tobytes(), vals.tobytes())
+                    else:
+                        ib, vb = (b"", b"")
+                    ordered_out.append(
+                        struct.pack("<BH", int(item["label"]), len(ib) // 2) + ib + vb
+                    )
+            else:
+                raw_ids = tokenizer(
+                    texts, truncation=True, max_length=args.max_length, padding=False
+                )["input_ids"]
+                normed = sorted(
+                    zip(range(len(window)), window, raw_ids), key=lambda r: len(r[-1])
+                )
+                ordered_out: list[bytes] = [b""] * len(window)
             for b_start in range(0, len(normed), args.batch_size):
                 sub = normed[b_start : b_start + args.batch_size]
                 enc = tokenizer.pad(
