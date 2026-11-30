@@ -8,8 +8,8 @@ Train a linear spam classification head (`spam_head`) over frozen sparse vocabul
 
 ```bash
 # Clone the repository
-git clone <repository-url>
-cd embedding-distillation
+git clone https://github.com/approximated-intelligence/sparse-spam-classifier
+cd sparse-spam-classifier
 
 # Install dependencies (requires uv)
 uv sync --extra cuda  # or: uv sync --extra cpu
