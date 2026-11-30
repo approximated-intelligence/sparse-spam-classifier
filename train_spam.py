@@ -225,7 +225,7 @@ class SpamTrainer(Trainer):
         return (loss, outputs) if return_outputs else loss
 
 
-def _sample_balanced_dirs(
+def sample_balanced_dirs(
     ham_dirs: list[str], spam_dirs: list[str], limit: int | None, seed: int = 42
 ) -> list[dict]:
     rng = random.Random(seed)
@@ -319,7 +319,7 @@ def main():
 
     ham_dirs = cli_args.ham or ["./maildir/ham"]
     spam_dirs = cli_args.spam or ["./maildir/spam"]
-    dataset = _sample_balanced_dirs(ham_dirs, spam_dirs, cli_args.limit, seed=42)
+    dataset = sample_balanced_dirs(ham_dirs, spam_dirs, cli_args.limit, seed=42)
     n_ham = sum((1 for x in dataset if x["label"] == 0))
     n_spam = len(dataset) - n_ham
     print(
