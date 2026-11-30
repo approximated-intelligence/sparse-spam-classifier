@@ -6,28 +6,20 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 import torch
 from transformers import AutoTokenizer, Trainer, TrainerCallback, TrainingArguments
 
-from email_normalization import (
-    normalize_email,
-    sample_balanced_dirs,
-)
+from email_normalization import normalize_email, sample_balanced_dirs, seen_exceptions
 from model_definition import ModernBertWithSparseAndSpamHeadModel
 
 
-class SpamTrainer(Trainer):
-    def __init__(self, tokenizer=None, max_length=2048, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+class SpamCollator:
+    def __init__(self, tokenizer, max_length: int = 2048):
         self.tokenizer = tokenizer
         self.max_length = max_length
-        self.misclassified = Counter()
 
-    def compute_loss(
-        self, model, inputs, num_items_in_batch=None, return_outputs=False
-    ):
-        device = next(model.parameters()).device
-        batch_items = []
-        for x in inputs:
+    def __call__(self, features: list[dict]) -> dict:
+        items: list[dict] = []
+        for x in features:
             if "text" in x:
-                batch_items.append(x)
+                items.append(x)
             else:
                 try:
                     with open(x["path"], "rb") as f:
@@ -38,28 +30,47 @@ class SpamTrainer(Trainer):
                         seen_exceptions.add(err)
                         print(f"EXCEPTION_TODO::{err}", flush=True)
                     mid, text = ("<error>", "")
-                batch_items.append(
+                items.append(
                     {"mid": mid, "path": x["path"], "text": text, "label": x["label"]}
                 )
         enc = self.tokenizer(
-            [x["text"] for x in batch_items],
+            [x["text"] for x in items],
             padding="longest",
             truncation=True,
             max_length=self.max_length,
             pad_to_multiple_of=64,
             return_tensors="pt",
-        ).to(device)
-        labels = torch.tensor(
-            [x["label"] for x in batch_items], dtype=torch.long, device=device
         )
-        outputs = model(**enc)
+        return {
+            "input_ids": enc["input_ids"],
+            "attention_mask": enc["attention_mask"],
+            "labels": torch.tensor([x["label"] for x in items], dtype=torch.long),
+            "meta": [(x["mid"], x["path"]) for x in items],
+        }
+
+
+class SpamTrainer(Trainer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.misclassified = Counter()
+
+    def compute_loss(
+        self, model, inputs, num_items_in_batch=None, return_outputs=False
+    ):
+        device = next(model.parameters()).device
+        labels = inputs["labels"].to(device)
+        outputs = model(
+            input_ids=inputs["input_ids"].to(device),
+            attention_mask=inputs["attention_mask"].to(device),
+        )
         logits = outputs["spam_logits"]
         loss = torch.nn.functional.cross_entropy(logits, labels)
         with torch.no_grad():
-            preds = logits.argmax(dim=-1)
-            for item, pred, label in zip(batch_items, preds, labels):
+            for (mid, path), pred, label in zip(
+                inputs["meta"], logits.argmax(dim=-1), labels
+            ):
                 if pred != label:
-                    self.misclassified[item["mid"], item["path"]] += 1
+                    self.misclassified[mid, path] += 1
         return (loss, outputs) if return_outputs else loss
 
 
@@ -103,12 +114,10 @@ def main():
         "models/ettin-encoder-17m", local_files_only=True, use_fast=True
     )
     assert tokenizer.is_fast, "Expected fast tokenizer for ettin-encoder-17m"
-
     model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
         cli_args.base_model, local_files_only=True
     )
     model.setup_for_spam_training().to(device)
-
     ham_dirs = cli_args.ham or ["./maildir/ham"]
     spam_dirs = cli_args.spam or ["./maildir/spam"]
     dataset = sample_balanced_dirs(ham_dirs, spam_dirs, cli_args.limit, seed=42)
@@ -118,7 +127,6 @@ def main():
         f"Sampled {len(dataset)} emails (ham={n_ham}, spam={n_spam}, batch_size={cli_args.batch_size}, grad_accum={cli_args.grad_accum}).",
         flush=True,
     )
-
     args = TrainingArguments(
         output_dir=cli_args.output_dir,
         num_train_epochs=cli_args.epochs,
@@ -134,17 +142,14 @@ def main():
         dataloader_num_workers=0,
         report_to="none",
     )
-
     trainer = SpamTrainer(
         model=model,
         args=args,
         train_dataset=dataset,
-        data_collator=lambda x: x,
-        tokenizer=tokenizer,
+        data_collator=SpamCollator(tokenizer, max_length=2048),
         callbacks=[EpochProgressCallback()],
     )
     trainer.train()
-
     print(
         "\nRepeatedly misclassified emails (likely mislabeled or hard outliers):",
         flush=True,

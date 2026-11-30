@@ -33,7 +33,6 @@ class StdinCachedIterableDataset(IterableDataset):
         self.rng = random.Random(seed)
         self.cache: list[tuple[int, np.ndarray, np.ndarray, int]] = []
         self.stream_exhausted = False
-
         stream = sys.stdin.buffer
         magic = _read_exact(stream, 4)
         if magic != b"SPSF":
@@ -59,7 +58,6 @@ class StdinCachedIterableDataset(IterableDataset):
                 record = (sample_idx, ids, vals, int(label))
                 self.cache.append(record)
                 yield record
-
             trailing = stream.read(1)
             if trailing:
                 raise RuntimeError(
@@ -73,6 +71,24 @@ class StdinCachedIterableDataset(IterableDataset):
                 yield self.cache[idx]
 
 
+class StdinDenseCollator:
+    def __init__(self, vocab_size: int):
+        self.vocab_size = vocab_size
+
+    def __call__(self, batch: list[tuple]) -> dict[str, torch.Tensor]:
+        embs = torch.zeros((len(batch), self.vocab_size), dtype=torch.float32)
+        labels = torch.empty(len(batch), dtype=torch.long)
+        sample_ids = torch.empty(len(batch), dtype=torch.long)
+        for row_idx, (sample_idx, ids, vals, lbl) in enumerate(batch):
+            if len(ids) > 0:
+                embs[row_idx, torch.from_numpy(ids.astype(np.int64))] = (
+                    torch.from_numpy(vals)
+                )
+            labels[row_idx] = lbl
+            sample_ids[row_idx] = sample_idx
+        return {"embs": embs, "labels": labels, "sample_ids": sample_ids}
+
+
 class StdinSpamTrainer(Trainer):
     def __init__(self, vocab_size: int, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -83,27 +99,17 @@ class StdinSpamTrainer(Trainer):
         self, model, inputs, num_items_in_batch=None, return_outputs=False
     ):
         device = next(model.parameters()).device
-        embs = torch.zeros(
-            (len(inputs), self.vocab_size), dtype=torch.float32, device=device
-        )
-        labels = torch.empty(len(inputs), dtype=torch.long, device=device)
-
-        for row_idx, (_, ids, vals, lbl) in enumerate(inputs):
-            if len(ids) > 0:
-                embs[row_idx, torch.from_numpy(ids.astype(np.int64)).to(device)] = (
-                    torch.from_numpy(vals).to(device)
-                )
-            labels[row_idx] = lbl
-
+        embs = inputs["embs"].to(device)
+        labels = inputs["labels"].to(device)
         logits = model.spam_head(embs)
         loss = nn.functional.cross_entropy(logits, labels)
-
         with torch.no_grad():
             preds = logits.argmax(dim=-1)
-            for (sample_idx, _, _, lbl), pred in zip(inputs, preds):
-                if int(pred) != lbl:
+            for sample_idx, lbl, pred in zip(
+                inputs["sample_ids"].tolist(), labels.tolist(), preds.tolist()
+            ):
+                if pred != lbl:
                     self.misclassified[sample_idx, lbl] += 1
-
         return (loss, {"spam_logits": logits}) if return_outputs else loss
 
 
@@ -116,6 +122,10 @@ class EpochProgressCallback(TrainerCallback):
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(
         description="Train spam_head with HF Trainer as anonymous sparse records stream from stdin."
     )
@@ -133,22 +143,25 @@ def main() -> None:
     )
     parser.add_argument("--lr", type=float, default=0.005)
     parser.add_argument("--output-dir", type=str, default="./checkpoints-spam")
+    parser.add_argument(
+        "--logging-steps",
+        type=int,
+        default=1,
+        help="Log training metrics every N optimizer steps (default: 1)",
+    )
     cli_args = parser.parse_args()
     assert cli_args.grad_accum >= 1, "--grad-accum must be >= 1"
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
         cli_args.base_model, local_files_only=True
     )
     model.setup_for_spam_training().to(device)
     vocab_size = int(model.config.vocab_size)
-
     dataset = StdinCachedIterableDataset(vocab_size=vocab_size, seed=42)
     print(
         f"Streaming {len(dataset)} sparse records from stdin (batch_size={cli_args.batch_size}, grad_accum={cli_args.grad_accum})...",
         flush=True,
     )
-
     training_args = TrainingArguments(
         output_dir=cli_args.output_dir,
         num_train_epochs=cli_args.epochs,
@@ -157,24 +170,22 @@ def main() -> None:
         learning_rate=cli_args.lr,
         lr_scheduler_type="cosine",
         warmup_steps=150,
-        logging_steps=10,
+        logging_steps=cli_args.logging_steps,
         logging_first_step=True,
         save_strategy="epoch",
         remove_unused_columns=False,
         dataloader_num_workers=0,
         report_to="none",
     )
-
     trainer = StdinSpamTrainer(
         vocab_size=vocab_size,
         model=model,
         args=training_args,
         train_dataset=dataset,
-        data_collator=lambda x: x,
+        data_collator=StdinDenseCollator(vocab_size),
         callbacks=[EpochProgressCallback()],
     )
     trainer.train()
-
     print("\nRepeatedly misclassified samples:", flush=True)
     for (sample_idx, lbl), count in trainer.misclassified.most_common():
         if count >= 2:
