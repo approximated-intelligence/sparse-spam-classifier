@@ -282,7 +282,11 @@ class EpochProgressCallback(TrainerCallback):
 def main():
     parser = argparse.ArgumentParser(description="Train sparse spam classifier.")
     parser.add_argument(
-        "--model", type=str, default="./checkpoints-mmarco/checkpoint-100000"
+        "--model",
+        "--base-model",
+        dest="base_model",
+        type=str,
+        default="./checkpoints-mmarco/checkpoint-100000",
     )
     parser.add_argument("--ham", type=str, action="append", default=None)
     parser.add_argument("--spam", type=str, action="append", default=None)
@@ -292,8 +296,16 @@ def main():
         default=None,
         help="Max total emails sampled evenly across all ham/spam dirs",
     )
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument(
+        "--grad-accum", type=int, default=1, help="Gradient accumulation steps"
+    )
+    parser.add_argument("--lr", type=float, default=0.005)
+    parser.add_argument("--output-dir", type=str, default="./checkpoints-spam")
     cli_args = parser.parse_args()
-
+    assert cli_args.batch_size >= 1, "--batch-size must be >= 1"
+    assert cli_args.grad_accum >= 1, "--grad-accum must be >= 1"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(
         "models/ettin-encoder-17m", local_files_only=True, use_fast=True
@@ -301,7 +313,7 @@ def main():
     assert tokenizer.is_fast, "Expected fast tokenizer for ettin-encoder-17m"
 
     model = ModernBertWithSparseAndSpamHeadModel.from_pretrained(
-        cli_args.model, local_files_only=True
+        cli_args.base_model, local_files_only=True
     )
     model.setup_for_spam_training().to(device)
 
@@ -310,13 +322,17 @@ def main():
     dataset = _sample_balanced_dirs(ham_dirs, spam_dirs, cli_args.limit, seed=42)
     n_ham = sum((1 for x in dataset if x["label"] == 0))
     n_spam = len(dataset) - n_ham
-    print(f"Sampled {len(dataset)} emails (ham={n_ham}, spam={n_spam}).", flush=True)
+    print(
+        f"Sampled {len(dataset)} emails (ham={n_ham}, spam={n_spam}, batch_size={cli_args.batch_size}, grad_accum={cli_args.grad_accum}).",
+        flush=True,
+    )
 
     args = TrainingArguments(
-        output_dir="./checkpoints-spam",
-        num_train_epochs=3,
-        per_device_train_batch_size=32,
-        learning_rate=5e-3,
+        output_dir=cli_args.output_dir,
+        num_train_epochs=cli_args.epochs,
+        per_device_train_batch_size=cli_args.batch_size,
+        gradient_accumulation_steps=cli_args.grad_accum,
+        learning_rate=cli_args.lr,
         lr_scheduler_type="cosine",
         warmup_steps=150,
         logging_steps=10,
