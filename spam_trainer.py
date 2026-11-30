@@ -192,10 +192,10 @@ def main():
     )
     trainer.train()
 
-    print("\nRepeatedly misclassified emails (likely mislabeled or hard outliers):")
+    print("\nRepeatedly misclassified emails (likely mislabeled or hard outliers):", flush=True)
     for (mid, path), count in trainer.misclassified.most_common():
         if count >= 2:
-            print(f"{count} {path} {mid}")
+            print(f"{count} {path} {mid}", flush=True)
 
 
 if __name__ == "__main__":
