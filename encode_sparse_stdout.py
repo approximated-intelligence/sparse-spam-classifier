@@ -38,6 +38,12 @@ def main() -> None:
         default=128,
         help="Streaming window size for length-sorted micro-batching (default: 128)",
     )
+    parser.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Skip the first N balanced records (e.g. --offset 100000 for disjoint test split)",
+    )
     args = parser.parse_args()
     if args.threads is not None:
         torch.set_num_threads(args.threads)
@@ -57,6 +63,7 @@ def main() -> None:
         args.spam or ["./maildir/spam"],
         args.limit,
         seed=42,
+        offset=args.offset,
     )
     print(
         f"Encoding {len(records)} emails on CPU (threads={torch.get_num_threads()}, max_length={args.max_length})...",
