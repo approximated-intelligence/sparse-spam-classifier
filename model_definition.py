@@ -87,6 +87,10 @@ AutoModelForMaskedLM.register(
 class ModernBertWithSparseHeadConfig(ModernBertConfig):
     model_type = "modern-bert-with-sparse-head"
 
+    def __init__(self, spam_bias: bool = True, **kwargs):
+        super().__init__(**kwargs)
+        self.spam_bias = bool(spam_bias)
+
 
 class ModernBertWithSparseHeadModel(ModernBertForMaskedLM):
     config_class = ModernBertWithSparseHeadConfig
@@ -193,7 +197,10 @@ class ModernBertWithSparseAndSpamHeadModel(ModernBertWithSparseHeadModel):
             config = ModernBertWithSparseAndSpamHeadConfig.from_dict(config.to_dict())
         super().__init__(config)
         self.spam_head = nn.Linear(
-            config.vocab_size, 2, bias=True, device=self.activation_head.weight.device
+            config.vocab_size,
+            2,
+            bias=bool(getattr(config, "spam_bias", True)),
+            device=self.activation_head.weight.device,
         )
         self.post_init()
 
@@ -236,6 +243,7 @@ class BagOfTokensSpamConfig(PretrainedConfig):
         vocab_size: int = 50368,
         sparse_mode: str = "binary",
         invalid_token_ids: list[int] | None = None,
+        spam_bias: bool = True,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -246,6 +254,7 @@ class BagOfTokensSpamConfig(PretrainedConfig):
         self.vocab_size = int(vocab_size)
         self.sparse_mode = sparse_mode
         self.invalid_token_ids = list(invalid_token_ids or [])
+        self.spam_bias = bool(spam_bias)
 
 
 class BagOfTokensSpamModel(PreTrainedModel):
@@ -253,7 +262,9 @@ class BagOfTokensSpamModel(PreTrainedModel):
 
     def __init__(self, config: BagOfTokensSpamConfig):
         super().__init__(config)
-        self.spam_head = nn.Linear(config.vocab_size, 2, bias=True)
+        self.spam_head = nn.Linear(
+            config.vocab_size, 2, bias=bool(getattr(config, "spam_bias", True))
+        )
         valid_mask = torch.ones(config.vocab_size, dtype=torch.bool)
         for tid in config.invalid_token_ids:
             if 0 <= int(tid) < config.vocab_size:
