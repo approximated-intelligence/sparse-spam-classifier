@@ -13,7 +13,9 @@ dependencies = [
     "html-to-markdown>=3.24.0",
     "huggingface-hub>=0.34.4",
     "isort>=6.0.1",
+    "matplotlib",
     "pyarrow>=22.0.0",
+    "seaborn"
 ]
 
 [project.optional-dependencies]
