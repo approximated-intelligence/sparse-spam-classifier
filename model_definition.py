@@ -265,14 +265,35 @@ class BagOfTokensSpamModel(PreTrainedModel):
         self.spam_head = nn.Linear(
             config.vocab_size, 2, bias=bool(getattr(config, "spam_bias", True))
         )
-        valid_mask = torch.ones(config.vocab_size, dtype=torch.bool)
-        for tid in config.invalid_token_ids:
-            if 0 <= int(tid) < config.vocab_size:
-                valid_mask[int(tid)] = False
-        self.register_buffer("valid_token_mask", valid_mask, persistent=False)
+        self.register_buffer(
+            "valid_token_mask",
+            torch.ones(config.vocab_size, dtype=torch.bool),
+            persistent=False,
+        )
+        self._valid_mask_ready = False
         self.post_init()
 
+    def _build_valid_mask(self, device: torch.device | str) -> torch.Tensor:
+        valid_mask = torch.ones(self.config.vocab_size, dtype=torch.bool, device=device)
+        for tid in self.config.invalid_token_ids:
+            if 0 <= int(tid) < self.config.vocab_size:
+                valid_mask[int(tid)] = False
+        return valid_mask
+
+    def _init_weights(self, module):
+        super()._init_weights(module)
+        if module is self and self.valid_token_mask.device.type != "meta":
+            self.valid_token_mask.copy_(
+                self._build_valid_mask(self.valid_token_mask.device)
+            )
+            self._valid_mask_ready = True
+
     def forward(self, input_ids, attention_mask, **kwargs):
+        if not self._valid_mask_ready:
+            self.valid_token_mask.copy_(
+                self._build_valid_mask(self.valid_token_mask.device)
+            )
+            self._valid_mask_ready = True
         batch_size, _ = input_ids.shape
         embeddings = torch.zeros(
             batch_size,
@@ -283,15 +304,12 @@ class BagOfTokensSpamModel(PreTrainedModel):
         token_mask = (attention_mask * self.valid_token_mask[input_ids]).to(
             torch.float32
         )
-        embeddings = embeddings.scatter_reduce_(
-            dim=1,
-            index=input_ids,
-            src=token_mask,
-            reduce="amax" if self.config.sparse_mode == "binary" else "sum",
-            include_self=False,
-        )
-        if self.config.sparse_mode == "log1p":
-            embeddings = torch.log1p(embeddings)
+        if self.config.sparse_mode == "binary":
+            embeddings.scatter_(dim=1, index=input_ids, src=token_mask)
+        else:
+            embeddings.scatter_add_(dim=1, index=input_ids, src=token_mask)
+            if self.config.sparse_mode == "log1p":
+                embeddings = torch.log1p(embeddings)
         spam_logits = self.spam_head(embeddings)
         spam_probs = torch.softmax(spam_logits, dim=-1)
         return {
