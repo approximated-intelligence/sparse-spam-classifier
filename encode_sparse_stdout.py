@@ -33,7 +33,7 @@ def main() -> None:
     parser.add_argument("--spam", type=str, action="append", default=None)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--max-length", type=int, default=512)
+    parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument(
         "--manifest",
         type=str,
