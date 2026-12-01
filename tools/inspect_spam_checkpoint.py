@@ -1,51 +1,30 @@
 import sys
 from pathlib import Path
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import os
-
-os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ['HF_HUB_OFFLINE'] = '1'
 import argparse
 from pathlib import Path
-
 import numpy as np
 import torch
 from transformers import AutoModel, AutoTokenizer, PreTrainedModel
-
 from email_normalization import load_maildir, normalize_email
+import model_definition
 
-
-def score_texts(
-    model: PreTrainedModel,
-    tokenizer,
-    texts: list[str],
-    batch_size: int = 32,
-    max_length: int = 2048,
-    pad_to: int = 64,
-) -> tuple[np.ndarray, torch.Tensor]:
+def score_texts(model: PreTrainedModel, tokenizer, texts: list[str], batch_size: int=32, max_length: int=2048, pad_to: int=64) -> tuple[np.ndarray, torch.Tensor]:
     device = next(model.parameters()).device
     all_probs = []
     all_embs = []
     for i in range(0, len(texts), batch_size):
-        batch = texts[i : i + batch_size]
-        enc = tokenizer(
-            batch,
-            padding="longest",
-            truncation=True,
-            max_length=max_length,
-            pad_to_multiple_of=pad_to,
-            return_tensors="pt",
-        ).to(device)
+        batch = texts[i:i + batch_size]
+        enc = tokenizer(batch, padding='longest', truncation=True, max_length=max_length, pad_to_multiple_of=pad_to, return_tensors='pt').to(device)
         with torch.no_grad():
             out = model(**enc)
-            all_probs.append(out["spam_probs"].float().cpu().numpy())
-            all_embs.append(out["embeddings"].float().cpu())
+            all_probs.append(out['spam_probs'].float().cpu().numpy())
+            all_embs.append(out['embeddings'].float().cpu())
     return (np.concatenate(all_probs, axis=0), torch.cat(all_embs, axis=0))
 
-
-def explain_email(
-    model: PreTrainedModel, tokenizer, emb: torch.Tensor, top_k: int = 10
-) -> tuple[list[tuple[str, float, float]], list[tuple[str, float, float]]]:
+def explain_email(model: PreTrainedModel, tokenizer, emb: torch.Tensor, top_k: int=10) -> tuple[list[tuple[str, float, float]], list[tuple[str, float, float]]]:
     """
     Compute each active token's contribution to (spam_logit - ham_logit).
     Positive = pushes toward SPAM; negative = pushes toward HAM.
@@ -59,12 +38,9 @@ def explain_email(
         delta = act * float(diff_weights[tid])
         tok = tokenizer.decode([tid])
         contribs.append((tok, delta, act))
-    spam_drivers = sorted(
-        [c for c in contribs if c[1] > 0], key=lambda x: x[1], reverse=True
-    )[:top_k]
+    spam_drivers = sorted([c for c in contribs if c[1] > 0], key=lambda x: x[1], reverse=True)[:top_k]
     ham_drivers = sorted([c for c in contribs if c[1] < 0], key=lambda x: x[1])[:top_k]
     return (spam_drivers, ham_drivers)
-
 
 def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
     pos = y_true == 1
@@ -72,23 +48,13 @@ def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
     n_pos = int(pos.sum())
     n_neg = int(neg.sum())
     if n_pos == 0 or n_neg == 0:
-        return float("nan")
+        return float('nan')
     order = np.argsort(y_score)
     ranks = np.empty_like(order, dtype=np.float64)
     ranks[order] = np.arange(1, len(y_score) + 1)
     return float((ranks[pos].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
-
-def evaluate_maildir(
-    model: PreTrainedModel,
-    tokenizer,
-    ham_dirs: list[str],
-    spam_dirs: list[str],
-    threshold: float = 0.5,
-    batch_size: int = 32,
-    top_errors: int = 10,
-    top_k_tokens: int = 8,
-) -> None:
+def evaluate_maildir(model: PreTrainedModel, tokenizer, ham_dirs: list[str], spam_dirs: list[str], threshold: float=0.5, batch_size: int=32, top_errors: int=10, top_k_tokens: int=8) -> None:
     records = []
     load_errors = []
     for d in ham_dirs:
@@ -100,10 +66,10 @@ def evaluate_maildir(
         records.extend(recs)
         load_errors.extend(errs)
     if not records:
-        print("No emails found in Maildir directories.", flush=True)
+        print('No emails found in Maildir directories.', flush=True)
         return
-    texts = [r["text"] for r in records]
-    y_true = np.array([int(r["label"]) for r in records], dtype=np.int64)
+    texts = [r['text'] for r in records]
+    y_true = np.array([int(r['label']) for r in records], dtype=np.int64)
     probs, embs = score_texts(model, tokenizer, texts, batch_size=batch_size)
     p_spam = probs[:, 1]
     y_pred = (p_spam >= threshold).astype(np.int64)
@@ -116,19 +82,16 @@ def evaluate_maildir(
     rec = tp / (tp + fn) if tp + fn > 0 else 0.0
     f1 = 2 * prec * rec / (prec + rec) if prec + rec > 0 else 0.0
     auc = compute_roc_auc(y_true, p_spam)
-    print(
-        f"\n=== Evaluation Summary (threshold={threshold:.2f}, n={len(y_true)}) ===",
-        flush=True,
-    )
-    print(f"Accuracy : {acc:.4f}", flush=True)
-    print(f"Precision: {prec:.4f}", flush=True)
-    print(f"Recall   : {rec:.4f}", flush=True)
-    print(f"F1 Score : {f1:.4f}", flush=True)
-    print(f"ROC-AUC  : {auc:.4f}", flush=True)
-    print("\nConfusion Matrix:", flush=True)
-    print(f"               Pred HAM    Pred SPAM", flush=True)
-    print(f"  Actual HAM   {tn:8d}    {fp:9d}", flush=True)
-    print(f"  Actual SPAM  {fn:8d}    {tp:9d}", flush=True)
+    print(f'\n=== Evaluation Summary (threshold={threshold:.2f}, n={len(y_true)}) ===', flush=True)
+    print(f'Accuracy : {acc:.4f}', flush=True)
+    print(f'Precision: {prec:.4f}', flush=True)
+    print(f'Recall   : {rec:.4f}', flush=True)
+    print(f'F1 Score : {f1:.4f}', flush=True)
+    print(f'ROC-AUC  : {auc:.4f}', flush=True)
+    print('\nConfusion Matrix:', flush=True)
+    print(f'               Pred HAM    Pred SPAM', flush=True)
+    print(f'  Actual HAM   {tn:8d}    {fp:9d}', flush=True)
+    print(f'  Actual SPAM  {fn:8d}    {tp:9d}', flush=True)
     errors = []
     for idx, (rec_item, yt, yp, ps) in enumerate(zip(records, y_true, y_pred, p_spam)):
         if yt != yp:
@@ -136,35 +99,19 @@ def evaluate_maildir(
             errors.append((conf, idx, rec_item, yt, yp, ps))
     errors.sort(reverse=True)
     if errors and top_errors > 0:
-        print(
-            f"\n=== Top {min(top_errors, len(errors))} Highest-Confidence Errors ===",
-            flush=True,
-        )
+        print(f'\n=== Top {min(top_errors, len(errors))} Highest-Confidence Errors ===', flush=True)
         for conf, idx, rec_item, yt, yp, ps in errors[:top_errors]:
-            kind = (
-                "FALSE POSITIVE (Ham -> Spam)"
-                if yp == 1
-                else "FALSE NEGATIVE (Spam -> Ham)"
-            )
-            spam_toks, ham_toks = explain_email(
-                model, tokenizer, embs[idx], top_k=top_k_tokens
-            )
-            spam_str = ", ".join((f"{t!r}:{d:+.2f}" for t, d, _ in spam_toks)) or "none"
-            ham_str = ", ".join((f"{t!r}:{d:+.2f}" for t, d, _ in ham_toks)) or "none"
-            print(f"\n[{kind}] p_spam={ps:.4f} (p_ham={1 - ps:.4f})", flush=True)
+            kind = 'FALSE POSITIVE (Ham -> Spam)' if yp == 1 else 'FALSE NEGATIVE (Spam -> Ham)'
+            spam_toks, ham_toks = explain_email(model, tokenizer, embs[idx], top_k=top_k_tokens)
+            spam_str = ', '.join((f'{t!r}:{d:+.2f}' for t, d, _ in spam_toks)) or 'none'
+            ham_str = ', '.join((f'{t!r}:{d:+.2f}' for t, d, _ in ham_toks)) or 'none'
+            print(f'\n[{kind}] p_spam={ps:.4f} (p_ham={1 - ps:.4f})', flush=True)
             print(f"  Path: {rec_item['path']}", flush=True)
             print(f"  MID : {rec_item['mid']}", flush=True)
-            print(f"  +Spam tokens: {spam_str}", flush=True)
-            print(f"  +Ham  tokens: {ham_str}", flush=True)
+            print(f'  +Spam tokens: {spam_str}', flush=True)
+            print(f'  +Ham  tokens: {ham_str}', flush=True)
 
-
-def inspect_files(
-    model: PreTrainedModel,
-    tokenizer,
-    file_paths: list[str],
-    threshold: float = 0.5,
-    top_k_tokens: int = 10,
-) -> None:
+def inspect_files(model: PreTrainedModel, tokenizer, file_paths: list[str], threshold: float=0.5, top_k_tokens: int=10) -> None:
     texts = []
     mids = []
     for p in file_paths:
@@ -172,90 +119,40 @@ def inspect_files(
         mids.append(mid)
         texts.append(text)
     probs, embs = score_texts(model, tokenizer, texts, batch_size=len(texts))
-    print("\n=== Single Email Predictions ===", flush=True)
+    print('\n=== Single Email Predictions ===', flush=True)
     for path, mid, prob, emb in zip(file_paths, mids, probs, embs):
         p_ham, p_spam = (float(prob[0]), float(prob[1]))
-        label = "SPAM" if p_spam >= threshold else "HAM"
+        label = 'SPAM' if p_spam >= threshold else 'HAM'
         spam_toks, ham_toks = explain_email(model, tokenizer, emb, top_k=top_k_tokens)
-        spam_str = (
-            ", ".join((f"{t!r}:{d:+.2f} (w={a:.2f})" for t, d, a in spam_toks))
-            or "none"
-        )
-        ham_str = (
-            ", ".join((f"{t!r}:{d:+.2f} (w={a:.2f})" for t, d, a in ham_toks)) or "none"
-        )
-        print(f"\nFile: {path} ({mid})", flush=True)
-        print(
-            f"  Prediction  : {label} (p_ham={p_ham:.2%}, p_spam={p_spam:.2%})",
-            flush=True,
-        )
-        print(f"  +Spam tokens: {spam_str}", flush=True)
-        print(f"  +Ham  tokens: {ham_str}", flush=True)
-
+        spam_str = ', '.join((f'{t!r}:{d:+.2f} (w={a:.2f})' for t, d, a in spam_toks)) or 'none'
+        ham_str = ', '.join((f'{t!r}:{d:+.2f} (w={a:.2f})' for t, d, a in ham_toks)) or 'none'
+        print(f'\nFile: {path} ({mid})', flush=True)
+        print(f'  Prediction  : {label} (p_ham={p_ham:.2%}, p_spam={p_spam:.2%})', flush=True)
+        print(f'  +Spam tokens: {spam_str}', flush=True)
+        print(f'  +Ham  tokens: {ham_str}', flush=True)
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Evaluate spam classifier metrics and inspect token-level confidence drivers."
-    )
-    parser.add_argument(
-        "checkpoint",
-        type=str,
-        help="Path to saved spam checkpoint (e.g. ./checkpoints-spam/checkpoint-450)",
-    )
-    parser.add_argument(
-        "--tokenizer", type=str, default=None, help="Path to tokenizer directory"
-    )
-    parser.add_argument("--ham", type=str, action="append", default=None)
-    parser.add_argument("--spam", type=str, action="append", default=None)
-    parser.add_argument(
-        "--file",
-        type=str,
-        action="append",
-        help="Individual raw email file to score and explain (can pass multiple times)",
-    )
-    parser.add_argument(
-        "--threshold", type=float, default=0.5, help="Spam probability threshold"
-    )
-    parser.add_argument(
-        "--batch-size", type=int, default=32, help="Batch size for Maildir eval"
-    )
-    parser.add_argument(
-        "--top-errors", type=int, default=10, help="Number of top errors to display"
-    )
-    parser.add_argument(
-        "--top-tokens", type=int, default=8, help="Top contributing tokens per side"
-    )
+    _ = model_definition.SPARSE_MODES
+    parser = argparse.ArgumentParser(description='Evaluate spam classifier metrics and inspect token-level confidence drivers.')
+    parser.add_argument('--model', '--base-model', dest='checkpoint', type=str, required=True, help='Path to saved spam checkpoint directory')
+    parser.add_argument('--tokenizer', type=str, default=None, help='Path to tokenizer directory')
+    parser.add_argument('--ham', type=str, action='append', default=None)
+    parser.add_argument('--spam', type=str, action='append', default=None)
+    parser.add_argument('--file', type=str, action='append', help='Individual raw email file to score and explain (can pass multiple times)')
+    parser.add_argument('--threshold', type=float, default=0.5, help='Spam probability threshold')
+    parser.add_argument('--batch-size', type=int, default=32, help='Batch size for Maildir eval')
+    parser.add_argument('--top-errors', type=int, default=10, help='Number of top errors to display')
+    parser.add_argument('--top-tokens', type=int, default=8, help='Top contributing tokens per side')
     args = parser.parse_args()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.tokenizer or args.checkpoint, local_files_only=True, use_fast=True
-    )
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer or args.checkpoint, local_files_only=True, use_fast=True)
     model = AutoModel.from_pretrained(args.checkpoint, local_files_only=True).to(device)
     model.eval()
     if args.file:
-        inspect_files(
-            model=model,
-            tokenizer=tokenizer,
-            file_paths=args.file,
-            threshold=args.threshold,
-            top_k_tokens=args.top_tokens,
-        )
+        inspect_files(model=model, tokenizer=tokenizer, file_paths=args.file, threshold=args.threshold, top_k_tokens=args.top_tokens)
     if args.ham and args.spam:
-        evaluate_maildir(
-            model=model,
-            tokenizer=tokenizer,
-            ham_dirs=args.ham,
-            spam_dirs=args.spam,
-            threshold=args.threshold,
-            batch_size=args.batch_size,
-            top_errors=args.top_errors,
-            top_k_tokens=args.top_tokens,
-        )
+        evaluate_maildir(model=model, tokenizer=tokenizer, ham_dirs=args.ham, spam_dirs=args.spam, threshold=args.threshold, batch_size=args.batch_size, top_errors=args.top_errors, top_k_tokens=args.top_tokens)
     elif not args.file:
-        parser.error(
-            "Provide either --ham and --spam for Maildir evaluation, or --file for single emails."
-        )
-
-
-if __name__ == "__main__":
+        parser.error('Provide either --ham and --spam for Maildir evaluation, or --file for single emails.')
+if __name__ == '__main__':
     main()
