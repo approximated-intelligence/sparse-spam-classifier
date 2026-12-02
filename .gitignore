@@ -9,3 +9,6 @@ uv.lock
 data
 checkpoint*
 datasets
+Inferred*
+*.log
+*.sprs
