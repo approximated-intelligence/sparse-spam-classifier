@@ -661,6 +661,19 @@ def normalize_email(raw_bytes: bytes) -> tuple[str, str]:
     return (mid, out_text.encode("utf-8", errors="replace").decode("utf-8"))
 
 
+def read_normalized_email(raw_bytes: bytes) -> tuple[str, str]:
+    text = raw_bytes.decode("utf-8", errors="replace").replace("\r", "").strip()
+    hdr_block, _, _ = text.partition("\n\n")
+    mid = "<no-message-id>"
+    for line in hdr_block.splitlines():
+        if line.lower().startswith("message-id:"):
+            val = _clean_val(line.partition(":")[2])
+            if val:
+                mid = val
+            break
+    return (mid, text)
+
+
 def index_maildir(path: str, label: int) -> list[dict]:
     items = []
     subdirs = [
@@ -677,7 +690,7 @@ def index_maildir(path: str, label: int) -> list[dict]:
     return items
 
 
-def load_maildir(path: str, label: int) -> list[dict]:
+def load_maildir(path: str, label: int, already_normalized: bool = False) -> list[dict]:
     records = []
     errors = []
     subdirs = [
@@ -693,7 +706,11 @@ def load_maildir(path: str, label: int) -> list[dict]:
                     continue
                 try:
                     with open(entry.path, "rb") as f:
-                        mid, text = normalize_email(f.read())
+                        mid, text = (
+                            read_normalized_email
+                            if already_normalized
+                            else normalize_email
+                        )(f.read())
                     records.append(
                         {
                             "mid": mid,

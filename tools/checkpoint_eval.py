@@ -11,7 +11,11 @@ import torch
 from transformers import AutoModel, AutoTokenizer, PreTrainedModel
 
 import model_definition
-from email_normalization import normalize_email, sample_balanced_dirs
+from email_normalization import (
+    normalize_email,
+    read_normalized_email,
+    sample_balanced_dirs,
+)
 
 
 def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
@@ -35,6 +39,7 @@ def score_items(
     macro_batch_size: int = 256,
     max_length: int = 2048,
     pad_to: int = 64,
+    already_normalized: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, list[str]]:
     device = next(model.parameters()).device
     n_total = len(items)
@@ -49,7 +54,9 @@ def score_items(
         texts: list[str] = []
         for off, item in enumerate(window):
             try:
-                mid, text = normalize_email(Path(item["path"]).read_bytes())
+                mid, text = (
+                    read_normalized_email if already_normalized else normalize_email
+                )(Path(item["path"]).read_bytes())
             except Exception as exc:
                 print(
                     f"EXCEPTION_TODO::{type(exc).__name__}: {exc}",
@@ -165,6 +172,11 @@ def main() -> None:
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--top-errors", type=int, default=15)
     parser.add_argument("--tokenizer", type=str, default=None)
+    parser.add_argument(
+        "--already-normalized",
+        action="store_true",
+        help="Skip normalize_email() for pre-flattened inputs",
+    )
     args = parser.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(
@@ -196,6 +208,7 @@ def main() -> None:
         batch_size=args.batch_size,
         macro_batch_size=args.macro_batch_size,
         max_length=args.max_length,
+        already_normalized=args.already_normalized,
     )
     auc = compute_roc_auc(y_true, p_spam)
     print(

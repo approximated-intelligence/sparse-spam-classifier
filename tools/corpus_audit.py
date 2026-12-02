@@ -10,7 +10,12 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from transformers import AutoTokenizer
 
-from email_normalization import TIER1_SIGNAL_ORDER, index_maildir, normalize_email
+from email_normalization import (
+    TIER1_SIGNAL_ORDER,
+    index_maildir,
+    normalize_email,
+    read_normalized_email,
+)
 
 DECODED_CS_RE = re.compile("^Decoded-Charset:\\s*(\\S+)", re.M)
 SIZE_BUCKET_RE = re.compile("^size-bucket:\\s*(\\S+)", re.M)
@@ -45,10 +50,12 @@ import itertools
 import multiprocessing as mp
 
 
-def _audit_worker_labeled(task: tuple[int, str]) -> tuple[int, bool, str, str]:
-    lbl, path_str = task
+def _audit_worker_labeled(task: tuple[int, str, bool]) -> tuple[int, bool, str, str]:
+    lbl, path_str, already_norm = task
     try:
-        mid, text = normalize_email(Path(path_str).read_bytes())
+        mid, text = (read_normalized_email if already_norm else normalize_email)(
+            Path(path_str).read_bytes()
+        )
         return (lbl, True, mid, text)
     except Exception:
         return (lbl, False, "<error>", "")
@@ -76,6 +83,7 @@ def audit_interleaved(
     tokenizer,
     workers: int = 4,
     tok_batch_size: int = 256,
+    already_normalized: bool = False,
 ) -> tuple[dict, dict]:
     stats = {0: _new_stats(), 1: _new_stats()}
     stats[0]["total"] = len(ham_items)
@@ -97,7 +105,7 @@ def audit_interleaved(
         buf.clear()
 
     interleaved = [
-        (int(item["label"]), item["path"])
+        (int(item["label"]), item["path"], already_normalized)
         for pair in itertools.zip_longest(ham_items, spam_items)
         for item in pair
         if item is not None
@@ -195,6 +203,11 @@ def main() -> None:
         ),
         help="Number of parallel worker processes (default: available affinity cores)",
     )
+    parser.add_argument(
+        "--already-normalized",
+        action="store_true",
+        help="Skip normalize_email() for pre-flattened inputs",
+    )
     args = parser.parse_args()
     tokenizer = AutoTokenizer.from_pretrained(
         args.tokenizer, local_files_only=True, use_fast=True
@@ -214,7 +227,11 @@ def main() -> None:
     )
     t0 = time.monotonic()
     ham_stats, spam_stats = audit_interleaved(
-        ham_items, spam_items, tokenizer, workers=args.workers
+        ham_items,
+        spam_items,
+        tokenizer,
+        workers=args.workers,
+        already_normalized=args.already_normalized,
     )
     elapsed = time.monotonic() - t0
     nh, ns = (ham_stats["total"], spam_stats["total"])

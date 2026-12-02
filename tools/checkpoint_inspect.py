@@ -13,7 +13,7 @@ import torch
 from transformers import AutoModel, AutoTokenizer, PreTrainedModel
 
 import model_definition
-from email_normalization import load_maildir, normalize_email
+from email_normalization import load_maildir, normalize_email, read_normalized_email
 
 
 def score_texts(
@@ -89,15 +89,16 @@ def evaluate_maildir(
     batch_size: int = 32,
     top_errors: int = 10,
     top_k_tokens: int = 8,
+    already_normalized: bool = False,
 ) -> None:
     records = []
     load_errors = []
     for d in ham_dirs:
-        recs, errs = load_maildir(d, 0)
+        recs, errs = load_maildir(d, 0, already_normalized=already_normalized)
         records.extend(recs)
         load_errors.extend(errs)
     for d in spam_dirs:
-        recs, errs = load_maildir(d, 1)
+        recs, errs = load_maildir(d, 1, already_normalized=already_normalized)
         records.extend(recs)
         load_errors.extend(errs)
     if not records:
@@ -165,11 +166,14 @@ def inspect_files(
     file_paths: list[str],
     threshold: float = 0.5,
     top_k_tokens: int = 10,
+    already_normalized: bool = False,
 ) -> None:
     texts = []
     mids = []
     for p in file_paths:
-        mid, text = normalize_email(Path(p).read_bytes())
+        mid, text = (read_normalized_email if already_normalized else normalize_email)(
+            Path(p).read_bytes()
+        )
         mids.append(mid)
         texts.append(text)
     probs, embs = score_texts(model, tokenizer, texts, batch_size=len(texts))
@@ -230,6 +234,11 @@ def main() -> None:
     parser.add_argument(
         "--top-tokens", type=int, default=8, help="Top contributing tokens per side"
     )
+    parser.add_argument(
+        "--already-normalized",
+        action="store_true",
+        help="Skip normalize_email() for pre-flattened inputs",
+    )
     args = parser.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(
@@ -244,6 +253,7 @@ def main() -> None:
             file_paths=args.file,
             threshold=args.threshold,
             top_k_tokens=args.top_tokens,
+            already_normalized=args.already_normalized,
         )
     if args.ham and args.spam:
         evaluate_maildir(
@@ -255,6 +265,7 @@ def main() -> None:
             batch_size=args.batch_size,
             top_errors=args.top_errors,
             top_k_tokens=args.top_tokens,
+            already_normalized=args.already_normalized,
         )
     elif not args.file:
         parser.error(

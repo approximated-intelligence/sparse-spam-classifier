@@ -14,7 +14,12 @@ from transformers import (
     TrainingArguments,
 )
 
-from email_normalization import normalize_email, sample_balanced_dirs, seen_exceptions
+from email_normalization import (
+    normalize_email,
+    read_normalized_email,
+    sample_balanced_dirs,
+    seen_exceptions,
+)
 from metrics_support import format_cm_line, format_margin_summary, format_margin_tails
 from model_definition import (
     SPARSE_MODES,
@@ -26,9 +31,12 @@ from model_definition import (
 
 
 class SpamCollator:
-    def __init__(self, tokenizer, max_length: int = 2048):
+    def __init__(
+        self, tokenizer, max_length: int = 2048, already_normalized: bool = False
+    ):
         self.tokenizer = tokenizer
         self.max_length = max_length
+        self.already_normalized = already_normalized
 
     def __call__(self, features: list[dict]) -> dict:
         items: list[dict] = []
@@ -38,7 +46,11 @@ class SpamCollator:
             else:
                 try:
                     with open(x["path"], "rb") as f:
-                        mid, text = normalize_email(f.read())
+                        mid, text = (
+                            read_normalized_email
+                            if self.already_normalized
+                            else normalize_email
+                        )(f.read())
                 except Exception as exc:
                     err = f"{type(exc).__name__}: {exc}"
                     if err not in seen_exceptions:
@@ -246,6 +258,11 @@ def main():
         default="true",
         help="Enable or disable bias term on spam_head (default: true)",
     )
+    parser.add_argument(
+        "--already-normalized",
+        action="store_true",
+        help="Skip normalize_email() for pre-flattened inputs",
+    )
     cli_args = parser.parse_args()
     assert cli_args.batch_size >= 1, "--batch-size must be >= 1"
     assert cli_args.grad_accum >= 1, "--grad-accum must be >= 1"
@@ -333,10 +350,18 @@ def main():
         model=model,
         args=args,
         train_dataset=dataset,
-        data_collator=SpamCollator(tokenizer, max_length=cli_args.max_length),
+        data_collator=SpamCollator(
+            tokenizer,
+            max_length=cli_args.max_length,
+            already_normalized=cli_args.already_normalized,
+        ),
         callbacks=[
             EpochProgressCallback(
-                SpamCollator(tokenizer, max_length=cli_args.max_length),
+                SpamCollator(
+                    tokenizer,
+                    max_length=cli_args.max_length,
+                    already_normalized=cli_args.already_normalized,
+                ),
                 eval_dataset,
                 cli_args.batch_size,
             )

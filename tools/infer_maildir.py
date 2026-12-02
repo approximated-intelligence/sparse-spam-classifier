@@ -12,7 +12,7 @@ import torch
 from transformers import AutoModel, AutoTokenizer
 
 import model_definition
-from email_normalization import normalize_email
+from email_normalization import normalize_email, read_normalized_email
 
 
 def _iter_maildir(path: str):
@@ -47,6 +47,7 @@ def _batched_infer(
     spam_threshold: float,
     include_mids: bool,
     device: torch.device,
+    already_normalized: bool = False,
 ):
     while True:
         chunk = list(islice(paths_iter, batch_size))
@@ -59,7 +60,9 @@ def _batched_infer(
             full_paths.append(os.path.abspath(path))
             try:
                 raw = Path(path).read_bytes()
-                mid, text = normalize_email(raw)
+                mid, text = (
+                    read_normalized_email if already_normalized else normalize_email
+                )(raw)
             except Exception as exc:
                 mid, text = (f"<error:{type(exc).__name__}>", "")
             mids.append(mid)
@@ -154,6 +157,11 @@ def main() -> None:
     parser.add_argument(
         "--device", type=str, default=None, help="Device override (e.g. cpu, cuda)"
     )
+    parser.add_argument(
+        "--already-normalized",
+        action="store_true",
+        help="Skip normalize_email() for pre-flattened inputs",
+    )
     args = parser.parse_args()
     if args.ham_threshold > args.spam_threshold:
         parser.error("--ham-threshold must be <= --spam-threshold")
@@ -205,6 +213,7 @@ def main() -> None:
             spam_threshold=args.spam_threshold,
             include_mids=args.mids,
             device=device,
+            already_normalized=args.already_normalized,
         ):
             writer.writerows(batch_rows)
             out_fh.flush()

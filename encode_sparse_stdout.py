@@ -10,7 +10,11 @@ import numpy as np
 import torch
 from transformers import AutoConfig, AutoTokenizer
 
-from email_normalization import normalize_email, sample_balanced_dirs
+from email_normalization import (
+    normalize_email,
+    read_normalized_email,
+    sample_balanced_dirs,
+)
 from model_definition import (
     SPARSE_MODE_TO_ID,
     SPARSE_MODES,
@@ -57,6 +61,11 @@ def main() -> None:
         type=float,
         default=0.1,
         help="Fraction of additional disjoint balanced records streamed for eval (default: 0.10)",
+    )
+    parser.add_argument(
+        "--already-normalized",
+        action="store_true",
+        help="Skip normalize_email() for pre-flattened inputs",
     )
     args = parser.parse_args()
     assert args.eval_ratio >= 0.0, "--eval-ratio must be >= 0.0"
@@ -139,7 +148,11 @@ def main() -> None:
                     with open(item["path"], "rb") as f:
                         raw = f.read()
                     n_bytes = len(raw)
-                    mid, text = normalize_email(raw)
+                    mid, text = (
+                        read_normalized_email
+                        if args.already_normalized
+                        else normalize_email
+                    )(raw)
                 except Exception as exc:
                     print(
                         f"EXCEPTION_TODO::{type(exc).__name__}: {exc}",
