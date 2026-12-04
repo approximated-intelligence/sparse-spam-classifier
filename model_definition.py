@@ -249,7 +249,7 @@ class BagOfTokensSpamConfig(PretrainedConfig):
         super().__init__(**kwargs)
         if sparse_mode not in ("binary", "count", "log1p", "softlog"):
             raise ValueError(
-                f"BagOfTokensSpamConfig sparse_mode must be binary/count/log1p, got {sparse_mode!r}"
+                f"BagOfTokensSpamConfig sparse_mode must be binary/count/log1p/softlog, got {sparse_mode!r}"
             )
         self.vocab_size = int(vocab_size)
         self.sparse_mode = sparse_mode
