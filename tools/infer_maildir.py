@@ -12,21 +12,15 @@ import torch
 from transformers import AutoModel, AutoTokenizer
 
 import model_definition
-from email_normalization import normalize_email, read_normalized_email
+from email_normalization import (
+    iter_maildir_paths,
+    normalize_email,
+    read_normalized_email,
+)
 
 
 def _iter_maildir(path: str):
-    subdirs = [
-        os.path.join(path, sub)
-        for sub in ("cur", "new")
-        if os.path.isdir(os.path.join(path, sub))
-    ]
-    scan_dirs = subdirs if subdirs else [path]
-    for folder in scan_dirs:
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if entry.is_file() and (not entry.name.startswith(".")):
-                    yield entry.path
+    yield from iter_maildir_paths(path)
 
 
 def _infer_label(p_spam: float, ham_threshold: float, spam_threshold: float) -> str:

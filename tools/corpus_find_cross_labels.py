@@ -2,15 +2,14 @@ import argparse
 import sys
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from email import policy
 from email.parser import BytesHeaderParser
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
 from email_normalization import (
+    EMAIL_POLICY,
     _clean_val,
-    _safe_header_get,  # noqa: E402
+    _safe_header_get,
     index_maildir,
 )
 
@@ -23,23 +22,23 @@ def _extract_mid(path: str) -> tuple[str, str]:
                 if line in (b"\n", b"\r\n"):
                     break
                 head_chunks.append(line)
-        msg = BytesHeaderParser(policy=policy.default).parsebytes(b"".join(head_chunks))
+        msg = BytesHeaderParser(policy=EMAIL_POLICY).parsebytes(b"".join(head_chunks))
         mid = _clean_val(_safe_header_get(msg, "message-id", "")) or "<no-message-id>"
-        return path, mid
+        return (path, mid)
     except Exception as exc:
-        return path, f"<error:{type(exc).__name__}>"
+        return (path, f"<error:{type(exc).__name__}>")
 
 
 def _scan_dirs(dirs: list[str], label: int, workers: int) -> dict[str, list[str]]:
+    seen_inodes: set[tuple[int, int]] = set()
     items = []
     for d in dirs:
-        items.extend(index_maildir(d, label))
+        items.extend(index_maildir(d, label, seen_inodes=seen_inodes))
     paths = [item["path"] for item in items]
-
     mid_to_paths: dict[str, list[str]] = defaultdict(list)
     with ProcessPoolExecutor(max_workers=workers) as pool:
         for path, mid in pool.map(_extract_mid, paths, chunksize=512):
-            if mid != "<no-message-id>" and not mid.startswith("<error:"):
+            if mid != "<no-message-id>" and (not mid.startswith("<error:")):
                 mid_to_paths[mid].append(path)
     return mid_to_paths
 
@@ -72,7 +71,6 @@ def main() -> None:
         help="Optional output TSV path (mid, ham_paths, spam_paths)",
     )
     args = parser.parse_args()
-
     print(
         "Indexing and extracting Message-IDs from HAM directories...",
         file=sys.stderr,
@@ -82,7 +80,6 @@ def main() -> None:
     print(
         f"  Unique valid HAM Message-IDs : {len(ham_mids)}", file=sys.stderr, flush=True
     )
-
     print(
         "Indexing and extracting Message-IDs from SPAM directories...",
         file=sys.stderr,
@@ -94,19 +91,13 @@ def main() -> None:
         file=sys.stderr,
         flush=True,
     )
-
     overlap = sorted(set(ham_mids).intersection(spam_mids))
     ham_files = sum(len(ham_mids[m]) for m in overlap)
     spam_files = sum(len(spam_mids[m]) for m in overlap)
-
     print(
-        f"\n=== Cross-Label Duplicate Summary ===\n"
-        f"Overlapping Message-IDs : {len(overlap)}\n"
-        f"Affected HAM files      : {ham_files}\n"
-        f"Affected SPAM files     : {spam_files}\n",
+        f"\n=== Cross-Label Duplicate Summary ===\nOverlapping Message-IDs : {len(overlap)}\nAffected HAM files      : {ham_files}\nAffected SPAM files     : {spam_files}\n",
         flush=True,
     )
-
     tsv_fh = open(args.tsv, "w", encoding="utf-8") if args.tsv else None
     try:
         if tsv_fh:

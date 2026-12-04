@@ -179,6 +179,7 @@ def _pct(count: int, total: int) -> str:
 
 
 def main() -> None:
+    seen_inodes: set[tuple[int, int]] = set()
     parser = argparse.ArgumentParser(
         description="Audit normalize_email behavior, signal rates, charset fallbacks, and token lengths."
     )
@@ -215,8 +216,12 @@ def main() -> None:
     assert tokenizer.is_fast, f"Expected fast tokenizer for {args.tokenizer}"
     ham_dirs = args.ham or ["./maildir/ham"]
     spam_dirs = args.spam or ["./maildir/spam"]
-    ham_items = [item for d in ham_dirs for item in index_maildir(d, 0)]
-    spam_items = [item for d in spam_dirs for item in index_maildir(d, 1)]
+    ham_items = [
+        item for d in ham_dirs for item in index_maildir(d, 0, seen_inodes=seen_inodes)
+    ]
+    spam_items = [
+        item for d in spam_dirs for item in index_maildir(d, 1, seen_inodes=seen_inodes)
+    ]
     if args.limit is not None:
         ham_items = ham_items[: args.limit]
         spam_items = spam_items[: args.limit]

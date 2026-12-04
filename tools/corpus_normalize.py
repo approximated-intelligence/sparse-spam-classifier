@@ -61,9 +61,8 @@ def store_and_link(
         write_atomic_bytes(cc_path, payload)
         deduped = False
         break
-
     dest_path = link_to_dir(cc_path, dest_dir)
-    return cc_path, dest_path, deduped
+    return (cc_path, dest_path, deduped)
 
 
 def _iter_stdin_paths(null_sep: bool):
@@ -120,27 +119,36 @@ def main() -> None:
         help="Log progress to stderr every N files (default: 1000)",
     )
     args = parser.parse_args()
-
     dest_root = Path(args.dest)
     cc_dir = dest_root / "CC"
     cc_dir.mkdir(parents=True, exist_ok=True)
     strip_prefix = Path(args.strip_prefix).resolve() if args.strip_prefix else None
-
+    inode_cache: dict[tuple[int, int], Path] = {}
     raw_cache: dict[bytes, Path] = {}
     total = 0
     unique_cc = 0
     raw_hits = 0
     norm_hits = 0
-
     for src_path in _iter_stdin_paths(args.null):
-        if not src_path.is_file():
+        try:
+            st = src_path.stat()
+        except OSError:
+            continue
+        if not os.path.stat.S_ISREG(st.st_mode):
             print(f"SKIP (not a file): {src_path}", file=sys.stderr, flush=True)
             continue
-
+        inode_key = (st.st_dev, st.st_ino)
+        cached_inode_cc = inode_cache.get(inode_key)
+        if cached_inode_cc is not None:
+            rel_dir = _compute_rel_dir(src_path, strip_prefix)
+            link_to_dir(cached_inode_cc, dest_root / rel_dir)
+            cc_path = cached_inode_cc
+            raw_hits += 1
+            total += 1
+            continue
         raw_bytes = src_path.read_bytes()
         rel_dir = _compute_rel_dir(src_path, strip_prefix)
         target_dir = dest_root / rel_dir
-
         raw_digest = hashlib.sha256(raw_bytes).digest()
         cached_cc = raw_cache.get(raw_digest)
         if cached_cc is not None:
@@ -156,7 +164,6 @@ def main() -> None:
                 norm_hits += 1
             else:
                 unique_cc += 1
-
         total += 1
         if args.progress_every > 0 and total % args.progress_every == 0:
             print(
@@ -164,7 +171,6 @@ def main() -> None:
                 file=sys.stderr,
                 flush=True,
             )
-
     print(
         f"Done: {total} files -> unique_cc={unique_cc} raw_hits={raw_hits} norm_hits={norm_hits} in {dest_root}",
         file=sys.stderr,

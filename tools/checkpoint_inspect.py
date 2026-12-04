@@ -91,14 +91,19 @@ def evaluate_maildir(
     top_k_tokens: int = 8,
     already_normalized: bool = False,
 ) -> None:
+    seen_inodes: set[tuple[int, int]] = set()
     records = []
     load_errors = []
     for d in ham_dirs:
-        recs, errs = load_maildir(d, 0, already_normalized=already_normalized)
+        recs, errs = load_maildir(
+            d, 0, already_normalized=already_normalized, seen_inodes=seen_inodes
+        )
         records.extend(recs)
         load_errors.extend(errs)
     for d in spam_dirs:
-        recs, errs = load_maildir(d, 1, already_normalized=already_normalized)
+        recs, errs = load_maildir(
+            d, 1, already_normalized=already_normalized, seen_inodes=seen_inodes
+        )
         records.extend(recs)
         load_errors.extend(errs)
     if not records:

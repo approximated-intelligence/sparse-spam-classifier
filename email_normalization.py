@@ -3,13 +3,48 @@ import os
 import random
 import re
 import zipfile
-from email import message_from_bytes as _raw_msg_from_bytes
 from email import policy
 from email.parser import BytesParser
 from urllib.parse import urlsplit
 
+import ftfy
+from charset_normalizer import from_bytes
+
+WESTERN_CODEPAGES = [
+    "utf-8",
+    "cp850",
+    "cp437",
+    "latin-1",
+    "iso-8859-15",
+    "cp1252",
+    "mac_roman",
+]
+FTFY_CFG = ftfy.TextFixerConfig(
+    unescape_html=False,
+    uncurl_quotes=False,
+    fix_line_breaks=False,
+    normalization="NFC",
+    remove_control_chars=True,
+)
+
+
+def repair_mojibake(text: str, signals: set[str] | None = None) -> str:
+    """Repair mojibake and strip non-whitespace Cc controls via ftfy while preserving HTML tags."""
+    if not text:
+        return ""
+    fixed = ftfy.fix_text(text, FTFY_CFG)
+    if fixed != text and signals is not None:
+        signals.add("mojibake-repaired")
+    return fixed
+
+
+from email.headerregistry import HeaderRegistry
+
 from html_to_markdown import InvalidInputError, convert
 
+EMAIL_POLICY = policy.default.clone(
+    header_factory=HeaderRegistry(use_default_map=False)
+)
 seen_exceptions: set[str] = set()
 KEEP_HEADERS = (
     "message-id",
@@ -62,10 +97,14 @@ HIDDEN_CSS_RE = re.compile(
 
 def _clean_val(val) -> str:
     try:
-        raw = " ".join(str(val).split())
+        s = str(val)
     except Exception:
-        raw = " ".join(repr(val).split())
-    return raw.encode("utf-8", errors="replace").decode("utf-8")
+        s = repr(val)
+    if any(56448 <= ord(ch) <= 56575 for ch in s):
+        raw_bytes = s.encode("utf-8", errors="surrogateescape")
+        s, _ = _decode_payload(raw_bytes, None)
+    collapsed = " ".join(s.split())
+    return repair_mojibake(collapsed).encode("utf-8", errors="replace").decode("utf-8")
 
 
 def _compress_separators(text: str) -> str:
@@ -88,23 +127,44 @@ def _detect_utf16_or_32(payload: bytes) -> str | None:
     return None
 
 
+HTML_BYTES_CHARSET_RE = re.compile(
+    b'<meta\\b[^>]*(?:charset\\s*=\\s*["\\x27]?\\s*([a-zA-Z0-9._-]+)|content\\s*=\\s*["\\x27][^"\\x27]*charset=([a-zA-Z0-9._-]+))',
+    re.I,
+)
+
+
+def _extract_part_bytes(part) -> bytes | None:
+    """Return CTE-decoded bytes, falling back to raw wire payload if CTE header lied."""
+    payload = part.get_payload(decode=True)
+    if isinstance(payload, bytes):
+        return payload
+    raw = part.get_payload(decode=False)
+    if isinstance(raw, str) and raw:
+        return raw.encode("latin-1", errors="surrogateescape")
+    return None
+
+
 def _decode_payload(
     payload: bytes | None, declared_charset: str | None
 ) -> tuple[str, str]:
     if not payload:
         return ("", "empty")
     candidates: list[str] = []
-    if declared_charset:
-        cleaned = declared_charset.strip().strip('"').strip("'").lower()
-        if cleaned.startswith("3d"):
-            cleaned = cleaned[2:].strip('"').strip("'")
-        candidates.append(cleaned)
-        if cleaned.startswith("cp-"):
-            candidates.append("cp" + cleaned[3:])
-    bom_enc = _detect_utf16_or_32(payload)
-    if bom_enc:
+    for cs in (declared_charset,):
+        if cs:
+            cleaned = cs.strip().strip('"').strip("'").lower()
+            if cleaned.startswith("3d"):
+                cleaned = cleaned[2:].strip('"').strip("'")
+            candidates.append(cleaned)
+            if cleaned.startswith("cp-"):
+                candidates.append("cp" + cleaned[3:])
+    if m_meta := HTML_BYTES_CHARSET_RE.search(payload[:2048]):
+        meta_raw = next((g for g in m_meta.groups() if g is not None), b"")
+        if meta_raw:
+            candidates.append(meta_raw.decode("ascii", errors="ignore").lower())
+    if bom_enc := _detect_utf16_or_32(payload):
         candidates.append(bom_enc)
-    candidates.extend(["utf-8", "cp1252", "latin-1"])
+    candidates.append("utf-8")
     seen: set[str] = set()
     for enc in candidates:
         if not enc or enc in seen:
@@ -112,11 +172,19 @@ def _decode_payload(
         seen.add(enc)
         try:
             text = payload.decode(enc, errors="strict")
-            if "\x00" in text and enc in ("cp1252", "latin-1"):
+            if "\x00" in text and enc not in (
+                "utf-16",
+                "utf-16-le",
+                "utf-16-be",
+                "utf-32",
+            ):
                 continue
             return (text, enc)
         except LookupError, UnicodeDecodeError:
             continue
+    best = from_bytes(payload, cp_isolation=WESTERN_CODEPAGES).best()
+    if best is not None:
+        return (str(best), best.encoding.lower().replace("_", "-"))
     return (payload.decode("latin-1", errors="replace"), "latin-1-replace")
 
 
@@ -339,7 +407,7 @@ def _part_header_lines(part, path: str) -> list[str]:
                 lines.append(f"{raw_name}: {cleaned}")
     ctype = part.get_content_type()
     if not part.is_multipart() and ctype not in ("text/plain", "text/html"):
-        payload = part.get_payload(decode=True)
+        payload = _extract_part_bytes(part)
         if isinstance(payload, bytes):
             lines.append(f"size-bucket: {_size_bucket(len(payload))}")
     return lines
@@ -414,14 +482,16 @@ def _flatten_parts(
         if md_cache is not None and id(part) in md_cache:
             content, actual = md_cache[id(part)]
         else:
-            payload = part.get_payload(decode=True)
+            payload = _extract_part_bytes(part)
             if isinstance(payload, bytes):
                 content, actual = _decode_payload(payload, declared)
+                content = repair_mojibake(content, None)
             else:
                 content, actual = (str(payload or ""), "none")
             content = ZERO_WIDTH_RE.sub("", content)
             if ctype == "text/html":
                 content = html_to_markdown(content)
+                content = repair_mojibake(content, None)
             content = _compress_separators(
                 _compress_whitespace(content.replace("\r", "").strip())
             )
@@ -492,6 +562,7 @@ TIER1_SIGNAL_ORDER = (
     "encrypted-pdf",
     "pdf-active-content",
     "corrupt-html",
+    "mojibake-repaired",
 )
 PDF_ENCRYPT_RE = re.compile(b"/Encrypt\\b")
 PDF_ACTIVE_RE = re.compile(b"/(?:JavaScript|JS|Launch|RichMedia|EmbeddedFile)\\b")
@@ -507,26 +578,12 @@ def _inspect_pdf_bytes(data: bytes, signals: set[str]) -> None:
 
 
 def _safe_header_get(msg, name: str, default: str = "") -> str:
-    try:
-        val = msg.get(name, default)
-        return default if val is None else str(val)
-    except Exception:
-        target = name.lower()
-        for k, raw_v in msg.raw_items():
-            if k.lower() == target:
-                return str(raw_v)
-        return default
+    val = msg.get(name, default)
+    return default if val is None else str(val)
 
 
 def _safe_header_items(msg) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    for k, raw_v in msg.raw_items():
-        try:
-            val = str(msg.policy.header_fetch_parse(k, raw_v))
-        except Exception:
-            val = str(raw_v)
-        out.append((k, val))
-    return out
+    return [(k, str(v)) for k, v in msg.items()]
 
 
 def _collect_x_signals(
@@ -546,7 +603,7 @@ def _collect_x_signals(
             _clean_val(_safe_header_get(part, "content-transfer-encoding", "")).lower(),
         )
         fname = (part.get_filename() or "").lower()
-        payload = part.get_payload(decode=True)
+        payload = _extract_part_bytes(part)
         if not isinstance(payload, bytes):
             continue
         if ctype in (
@@ -558,6 +615,7 @@ def _collect_x_signals(
             _inspect_pdf_bytes(payload, signals)
         if ctype in ("text/plain", "text/html"):
             content, actual = _decode_payload(payload, part.get_content_charset())
+            content = repair_mojibake(content, signals)
             if ZERO_WIDTH_RE.search(content) or BIDI_RE.search(content):
                 signals.add("zw-chars")
             if _has_mixed_script_word(content):
@@ -595,9 +653,9 @@ def _is_flattened_body(body: str) -> bool:
     return bool(sep) and head.lower() in PART_HEADERS_SET
 
 
-def _wire_header_map(raw_bytes: bytes) -> dict[str, list[str]]:
+def _wire_header_map(msg) -> dict[str, list[str]]:
     wire: dict[str, list[str]] = {}
-    for raw_name, raw_val in _raw_msg_from_bytes(raw_bytes).items():
+    for raw_name, raw_val in msg.raw_items():
         low = raw_name.lower()
         raw_str = str(raw_val)
         if (
@@ -613,7 +671,7 @@ def _wire_header_map(raw_bytes: bytes) -> dict[str, list[str]]:
 
 
 def normalize_email(raw_bytes: bytes) -> tuple[str, str]:
-    msg = BytesParser(policy=policy.default).parsebytes(raw_bytes)
+    msg = BytesParser(policy=EMAIL_POLICY).parsebytes(raw_bytes)
     mid = _clean_val(_safe_header_get(msg, "message-id", "")) or "<no-message-id>"
     if (
         msg.get_content_type() == "text/plain"
@@ -623,7 +681,7 @@ def normalize_email(raw_bytes: bytes) -> tuple[str, str]:
             == "8bit"
         )
     ):
-        payload = msg.get_payload(decode=True)
+        payload = _extract_part_bytes(msg)
         body = (
             (
                 payload.decode("utf-8", errors="replace")
@@ -639,7 +697,7 @@ def normalize_email(raw_bytes: bytes) -> tuple[str, str]:
             if sep:
                 return (mid, (raw_hdrs.strip() + "\n\n" + body).strip())
     headers: list[str] = []
-    wire_map = _wire_header_map(raw_bytes)
+    wire_map = _wire_header_map(msg)
     for raw_name, val in _safe_header_items(msg):
         low = raw_name.lower()
         if low in KEEP_HEADERS_SET and (not low.startswith("content-")):
@@ -662,7 +720,9 @@ def normalize_email(raw_bytes: bytes) -> tuple[str, str]:
 
 
 def read_normalized_email(raw_bytes: bytes) -> tuple[str, str]:
-    text = raw_bytes.decode("utf-8", errors="replace").replace("\r", "").strip()
+    text = repair_mojibake(
+        raw_bytes.decode("utf-8", errors="replace").replace("\r", "").strip()
+    )
     hdr_block, _, _ = text.partition("\n\n")
     mid = "<no-message-id>"
     for line in hdr_block.splitlines():
@@ -674,57 +734,71 @@ def read_normalized_email(raw_bytes: bytes) -> tuple[str, str]:
     return (mid, text)
 
 
-def index_maildir(path: str, label: int) -> list[dict]:
-    items = []
-    subdirs = [
-        os.path.join(path, sub)
-        for sub in ("cur", "new")
-        if os.path.isdir(os.path.join(path, sub))
+def iter_maildir_paths(path: str, seen_inodes: set[tuple[int, int]] | None = None):
+    """Recursively yield unique regular file paths under a Maildir or nested directory, skipping hardlinks."""
+    if seen_inodes is None:
+        seen_inodes = set()
+    if os.path.isfile(path):
+        if os.path.basename(path).startswith("."):
+            return
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        key = (st.st_dev, st.st_ino)
+        if key not in seen_inodes:
+            seen_inodes.add(key)
+            yield path
+        return
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            full_path = os.path.join(dirpath, fname)
+            try:
+                st = os.stat(full_path)
+            except OSError:
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen_inodes:
+                continue
+            seen_inodes.add(key)
+            yield full_path
+
+
+def index_maildir(
+    path: str, label: int, seen_inodes: set[tuple[int, int]] | None = None
+) -> list[dict]:
+    return [
+        {"path": p, "label": int(label)}
+        for p in iter_maildir_paths(path, seen_inodes=seen_inodes)
     ]
-    scan_dirs = subdirs if subdirs else [path]
-    for folder in scan_dirs:
-        with os.scandir(folder) as entries:
-            for entry in sorted(entries, key=lambda e: e.name):
-                if entry.is_file() and (not entry.name.startswith(".")):
-                    items.append({"path": entry.path, "label": int(label)})
-    return items
 
 
-def load_maildir(path: str, label: int, already_normalized: bool = False) -> list[dict]:
+def load_maildir(
+    path: str,
+    label: int,
+    already_normalized: bool = False,
+    seen_inodes: set[tuple[int, int]] | None = None,
+) -> list[dict]:
     records = []
     errors = []
-    subdirs = [
-        os.path.join(path, sub)
-        for sub in ("cur", "new")
-        if os.path.isdir(os.path.join(path, sub))
-    ]
-    scan_dirs = subdirs if subdirs else [path]
-    for folder in scan_dirs:
-        with os.scandir(folder) as entries:
-            for entry in sorted(entries, key=lambda e: e.name):
-                if not entry.is_file() or entry.name.startswith("."):
-                    continue
-                try:
-                    with open(entry.path, "rb") as f:
-                        mid, text = (
-                            read_normalized_email
-                            if already_normalized
-                            else normalize_email
-                        )(f.read())
-                    records.append(
-                        {
-                            "mid": mid,
-                            "path": entry.path,
-                            "text": text,
-                            "label": int(label),
-                        }
-                    )
-                except Exception as exc:
-                    err = f"{type(exc).__name__}: {exc}"
-                    errors.append((entry.path, err))
-                    if err not in seen_exceptions:
-                        seen_exceptions.add(err)
-                        print(f"EXCEPTION_TODO::{err}", flush=True)
+    for entry_path in iter_maildir_paths(path, seen_inodes=seen_inodes):
+        try:
+            with open(entry_path, "rb") as f:
+                mid, text = (
+                    read_normalized_email if already_normalized else normalize_email
+                )(f.read())
+            records.append(
+                {"mid": mid, "path": entry_path, "text": text, "label": int(label)}
+            )
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            errors.append((entry_path, err))
+            if err not in seen_exceptions:
+                seen_exceptions.add(err)
+                print(f"EXCEPTION_TODO::{err}", flush=True)
     return (records, errors)
 
 
@@ -736,9 +810,10 @@ def sample_balanced_dirs(
     offset: int = 0,
 ) -> list[dict]:
     rng = random.Random(seed)
+    seen_inodes: set[tuple[int, int]] = set()
 
     def _ordered_class(dirs: list[str], label: int) -> list[dict]:
-        pools = [index_maildir(d, label) for d in dirs]
+        pools = [index_maildir(d, label, seen_inodes=seen_inodes) for d in dirs]
         for p in pools:
             rng.shuffle(p)
         out: list[dict] = []
