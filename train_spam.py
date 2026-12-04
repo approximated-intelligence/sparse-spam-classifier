@@ -368,6 +368,7 @@ def main():
         ],
         l1=cli_args.l1,
         ham_weight=cli_args.ham_weight,
+        processing_class=tokenizer,
     )
     trainer.train()
     model.save_pretrained(cli_args.output_dir)

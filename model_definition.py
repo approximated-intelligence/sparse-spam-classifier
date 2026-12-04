@@ -304,15 +304,22 @@ class BagOfTokensSpamModel(PreTrainedModel):
         token_mask = (attention_mask * self.valid_token_mask[input_ids]).to(
             torch.float32
         )
-        if self.config.sparse_mode == "binary":
-            embeddings.scatter_(dim=1, index=input_ids, src=token_mask)
-        else:
-            embeddings.scatter_add_(dim=1, index=input_ids, src=token_mask)
-            if self.config.sparse_mode == "log1p":
+        match self.config.sparse_mode:
+            case "binary":
+                embeddings.scatter_(dim=1, index=input_ids, src=token_mask)
+            case "count":
+                embeddings.scatter_add_(dim=1, index=input_ids, src=token_mask)
+            case "log1p":
+                embeddings.scatter_add_(dim=1, index=input_ids, src=token_mask)
                 embeddings = torch.log1p(embeddings)
-            elif self.config.sparse_mode == "softlog":
+            case "softlog":
+                embeddings.scatter_add_(dim=1, index=input_ids, src=token_mask)
                 lg = torch.log1p(embeddings)
                 embeddings = lg / (1.0 + lg)
+            case _:
+                raise ValueError(
+                    f"Unsupported sparse_mode: {self.config.sparse_mode!r}"
+                )
         spam_logits = self.spam_head(embeddings)
         spam_probs = torch.softmax(spam_logits, dim=-1)
         verdict = spam_logits[:, 1] - spam_logits[:, 0]

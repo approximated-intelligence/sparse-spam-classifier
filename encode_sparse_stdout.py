@@ -192,15 +192,20 @@ def main() -> None:
                         arr = arr[~np.isin(arr, special_ids_arr)]
                     if len(arr) > 0:
                         uids, cnts = np.unique(arr, return_counts=True)
-                        vals = (
-                            np.ones(len(uids), dtype="<f4")
-                            if args.sparse_mode == "binary"
-                            else (
-                                cnts.astype("<f4")
-                                if args.sparse_mode == "count"
-                                else np.log1p(cnts).astype("<f4")
-                            )
-                        )
+                        match args.sparse_mode:
+                            case "binary":
+                                vals = np.ones(len(uids), dtype="<f4")
+                            case "count":
+                                vals = cnts.astype("<f4")
+                            case "log1p":
+                                vals = np.log1p(cnts).astype("<f4")
+                            case "softlog":
+                                lg = np.log1p(cnts)
+                                vals = (lg / (1.0 + lg)).astype("<f4")
+                            case _:
+                                raise ValueError(
+                                    f"Unsupported sparse_mode: {args.sparse_mode!r}"
+                                )
                         ib, vb = (uids.astype("<u2").tobytes(), vals.tobytes())
                     else:
                         ib, vb = (b"", b"")
