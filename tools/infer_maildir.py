@@ -9,18 +9,36 @@ from pathlib import Path
 os.environ["HF_HUB_OFFLINE"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import torch
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoTokenizer
 
 import model_definition
 from email_normalization import (
-    iter_maildir_paths,
     normalize_email,
     read_normalized_email,
+    sample_balanced_dirs,
 )
 
 
-def _iter_maildir(path: str):
-    yield from iter_maildir_paths(path)
+def _iter_eval_split(
+    ham_dirs: list[str], spam_dirs: list[str], offset: int, limit: int | None
+):
+    for item in sample_balanced_dirs(
+        ham_dirs, spam_dirs, limit, seed=42, offset=offset
+    ):
+        yield item["path"]
+
+
+def _iter_maildir(paths: list[str]):
+    for root in paths:
+        if os.path.isfile(root):
+            if not os.path.basename(root).startswith("."):
+                yield root
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for fname in sorted(filenames):
+                if not fname.startswith("."):
+                    yield os.path.join(dirpath, fname)
 
 
 def _infer_label(p_spam: float, ham_threshold: float, spam_threshold: float) -> str:
@@ -43,52 +61,89 @@ def _batched_infer(
     device: torch.device,
     already_normalized: bool = False,
 ):
+    inode_cache: dict[tuple[int, int], dict[str, str]] = {}
     while True:
-        chunk = list(islice(paths_iter, batch_size))
-        if not chunk:
-            break
-        mids: list[str] = []
-        texts: list[str] = []
-        full_paths: list[str] = []
-        for path in chunk:
-            full_paths.append(os.path.abspath(path))
+        batch_rows: list[dict[str, str]] = []
+        uncached: list[tuple[int, str, tuple[int, int] | None]] = []
+        while len(uncached) < batch_size:
+            path = next(paths_iter, None)
+            if path is None:
+                break
+            fpath = os.path.abspath(path)
             try:
-                raw = Path(path).read_bytes()
-                mid, text = (
-                    read_normalized_email if already_normalized else normalize_email
-                )(raw)
-            except Exception as exc:
-                mid, text = (f"<error:{type(exc).__name__}>", "")
-            mids.append(mid)
-            texts.append(text)
-        enc = tokenizer(
-            texts,
-            truncation=True,
-            max_length=max_length,
-            padding="longest",
-            pad_to_multiple_of=64,
-            return_tensors="pt",
-        ).to(device)
-        with torch.inference_mode():
-            outputs = model(**enc)
-            logits = outputs["spam_logits"].float().cpu().numpy()
-            probs = outputs["spam_probs"].float().cpu().numpy()
-        batch_rows = []
-        for fpath, mid, (p_ham, p_spam), (l_ham, l_spam) in zip(
-            full_paths, mids, probs, logits
-        ):
-            row = {
-                "inferred_label": _infer_label(
-                    float(p_spam), ham_threshold, spam_threshold
-                ),
-                "ham_logit": f"{float(l_ham):.6f}",
-                "spam_logit": f"{float(l_spam):.6f}",
-                "spam_prob": f"{float(p_spam):.6f}",
-                "path": fpath,
-            }
-            if include_mids:
-                row["mid"] = mid
-            batch_rows.append(row)
+                st = os.stat(fpath)
+                key: tuple[int, int] | None = (st.st_dev, st.st_ino)
+            except OSError:
+                key = None
+            if key is not None and key in inode_cache:
+                cached = dict(inode_cache[key])
+                cached["path"] = fpath
+                batch_rows.append(cached)
+            else:
+                slot = len(batch_rows)
+                batch_rows.append({})
+                uncached.append((slot, fpath, key))
+        if not batch_rows:
+            break
+        if uncached:
+            mids: list[str] = []
+            texts: list[str] = []
+            for _, fpath, _ in uncached:
+                try:
+                    raw = Path(fpath).read_bytes()
+                    mid, text = (
+                        read_normalized_email if already_normalized else normalize_email
+                    )(raw)
+                except Exception as exc:
+                    mid, text = (f"<error:{type(exc).__name__}>", "")
+                mids.append(mid)
+                texts.append(text)
+            enc = tokenizer(
+                texts,
+                truncation=True,
+                max_length=max_length,
+                padding="longest",
+                pad_to_multiple_of=64,
+                return_tensors="pt",
+            ).to(device)
+            with torch.inference_mode():
+                outputs = model(**enc)
+                logits = outputs["spam_logits"].float().cpu().numpy()
+                probs = outputs["spam_probs"].float().cpu().numpy()
+                verdicts = (
+                    outputs["verdict"].float().cpu().numpy()
+                    if "verdict" in outputs
+                    else logits[:, 1] - logits[:, 0]
+                )
+                evidences = (
+                    outputs["evidence"].float().cpu().numpy()
+                    if "evidence" in outputs
+                    else logits[:, 1] + logits[:, 0]
+                )
+            for (
+                (slot, fpath, key),
+                mid,
+                (p_ham, p_spam),
+                (l_ham, l_spam),
+                verd,
+                evid,
+            ) in zip(uncached, mids, probs, logits, verdicts, evidences):
+                row = {
+                    "inferred_label": _infer_label(
+                        float(p_spam), ham_threshold, spam_threshold
+                    ),
+                    "ham_logit": f"{float(l_ham):.6f}",
+                    "spam_logit": f"{float(l_spam):.6f}",
+                    "verdict": f"{float(verd):.6f}",
+                    "evidence": f"{float(evid):.6f}",
+                    "spam_prob": f"{float(p_spam):.6f}",
+                    "path": fpath,
+                }
+                if include_mids:
+                    row["mid"] = mid
+                batch_rows[slot] = row
+                if key is not None:
+                    inode_cache[key] = row
         yield batch_rows
 
 
@@ -104,7 +159,30 @@ def main() -> None:
         help="Path to saved spam checkpoint directory",
     )
     parser.add_argument(
-        "--maildir", type=str, required=True, help="Path to Maildir directory"
+        "--dir",
+        "--maildir",
+        dest="maildir",
+        type=str,
+        action="append",
+        default=None,
+        help="Path to Maildir directory (repeatable)",
+    )
+    parser.add_argument(
+        "--ham",
+        type=str,
+        action="append",
+        default=None,
+        help="Ham Maildir directory (repeatable)",
+    )
+    parser.add_argument(
+        "--spam",
+        type=str,
+        action="append",
+        default=None,
+        help="Spam Maildir directory (repeatable)",
+    )
+    parser.add_argument(
+        "--offset", type=int, default=0, help="Skip first N records (default: 0)"
     )
     parser.add_argument(
         "--ham-threshold",
@@ -169,17 +247,42 @@ def main() -> None:
         args.model, local_files_only=True, use_fast=True
     )
     model = (
-        AutoModel.from_pretrained(args.model, local_files_only=True).to(device).eval()
+        AutoModel.from_pretrained(args.model, local_files_only=True)
+        .to(device)
+        .to(device)
+        .eval()
     )
-    paths_iter = _iter_maildir(args.maildir)
-    if args.limit is not None:
-        paths_iter = islice(paths_iter, args.limit)
+    if args.ham or args.spam:
+        paths_iter = _iter_eval_split(
+            args.ham or ["./maildir/ham"],
+            args.spam or ["./maildir/spam"],
+            args.offset,
+            args.limit,
+        )
+        src_desc = f"balanced(ham={args.ham}, spam={args.spam}, offset={args.offset})"
+    elif args.maildir:
+        paths_iter = _iter_maildir(args.maildir)
+        if args.offset > 0:
+            paths_iter = islice(paths_iter, args.offset, None)
+        if args.limit is not None:
+            paths_iter = islice(paths_iter, args.limit)
+        src_desc = f"{args.maildir} (offset={args.offset})"
+    else:
+        parser.error("Provide --maildir <path> or --ham/--spam <path>.")
     print(
-        f"Streaming {args.maildir} (batch_size={args.batch_size}, ham<{args.ham_threshold}, spam>={args.spam_threshold})...",
+        f"Streaming {src_desc} (batch_size={args.batch_size}, ham<{args.ham_threshold}, spam>={args.spam_threshold})...",
         file=sys.stderr,
         flush=True,
     )
-    fieldnames = ["inferred_label", "ham_logit", "spam_logit", "spam_prob", "path"]
+    fieldnames = [
+        "inferred_label",
+        "ham_logit",
+        "spam_logit",
+        "verdict",
+        "evidence",
+        "spam_prob",
+        "path",
+    ]
     if args.mids:
         fieldnames.append("mid")
     out_fh = (

@@ -56,7 +56,7 @@ def _print_sigma_table(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Read infer_maildir TSV from stdin, print ±3σ quantiles, and render a Seaborn 3x4 histogram PNG."
+        description="Read infer_maildir TSV from stdin, print ±3σ quantiles, and render a Seaborn 5x4 histogram PNG."
     )
     parser.add_argument(
         "--title", type=str, default=None, help="Optional title label for the figure"
@@ -79,25 +79,32 @@ def main() -> None:
         help="Also use log scale on the UNC subplot y-axis",
     )
     args = parser.parse_args()
-    inferred_list: list[str] = []
-    hm_list: list[float] = []
-    sp_list: list[float] = []
-    prob_list: list[float] = []
-    reader = csv.DictReader(sys.stdin, delimiter="\t")
-    for row in reader:
+    inferred_list, hm_list, sp_list, vd_list, ev_list, prob_list = (
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
+    for row in csv.DictReader(sys.stdin, delimiter="\t"):
         if not row or "inferred_label" not in row:
             continue
         inferred_list.append(row["inferred_label"].strip())
-        hm_list.append(float(row["ham_logit"]))
-        sp_list.append(float(row["spam_logit"]))
+        h_val, s_val = (float(row["ham_logit"]), float(row["spam_logit"]))
+        hm_list.append(h_val)
+        sp_list.append(s_val)
+        vd_list.append(float(row["verdict"]) if "verdict" in row else s_val - h_val)
+        ev_list.append(float(row["evidence"]) if "evidence" in row else s_val + h_val)
         prob_list.append(float(row["spam_prob"]))
     if not inferred_list:
         print("No rows read from stdin.", file=sys.stderr)
         sys.exit(1)
     inferred = np.array(inferred_list)
-    hm = np.array(hm_list, dtype=np.float64)
-    sp = np.array(sp_list, dtype=np.float64)
-    prob = np.array(prob_list, dtype=np.float64)
+    hm, sp, vd, ev, prob = (
+        np.array(x, dtype=np.float64)
+        for x in (hm_list, sp_list, vd_list, ev_list, prob_list)
+    )
     n_tot = len(inferred)
     c_all, c_ham, c_unc, c_spam = sns.color_palette("muted", n_colors=4)
     cols = [
@@ -107,36 +114,35 @@ def main() -> None:
         ("Inferred: SPAM", inferred == "SPAM", c_spam),
     ]
     rows_meta = [
-        ("ham_logit (col 2)", hm),
-        ("spam_logit (col 3)", sp),
-        ("spam_prob (col 4)", prob),
+        ("ham_logit", hm, [(-36.0, 36.0), (-36.0, 2.0), (-3.0, 3.0), (-2.0, 36.0)]),
+        ("spam_logit", sp, [(-36.0, 36.0), (-36.0, 2.0), (-3.0, 3.0), (-2.0, 36.0)]),
+        ("verdict (s-h)", vd, [(-72.0, 72.0), (-72.0, -1.0), (-2.0, 2.0), (1.0, 72.0)]),
+        ("evidence (s+h)", ev, [(-4.5, 4.5), (-4.5, 4.5), (-4.5, 4.5), (-4.5, 4.5)]),
+        ("spam_prob", prob, None),
     ]
-    _print_sigma_table(rows_meta, cols, n_tot)
-    logit_col_xlims: list[tuple[float, float]] = [
-        (-15.0, 15.0),
-        (-15.0, 0.0),
-        (-1.5, 1.5),
-        (0.0, 15.0),
-    ]
-    sns.set_theme(style="whitegrid", context="notebook", font_scale=0.9)
-    fig, axes = plt.subplots(3, 4, figsize=(16.5, 11.2), constrained_layout=True)
-    for r_idx, (metric_name, values) in enumerate(rows_meta):
+    _print_sigma_table([(m, v) for m, v, _ in rows_meta], cols, n_tot)
+    sns.set_theme(style="whitegrid", context="notebook", font_scale=0.88)
+    fig, axes = plt.subplots(
+        len(rows_meta), 4, figsize=(16.5, 17.0), constrained_layout=True
+    )
+    for r_idx, (metric_name, values, xlims) in enumerate(rows_meta):
         row_cols = [cols[0], cols[3], cols[2], cols[1]] if r_idx == 0 else cols
         for c_idx, (col_title, mask, color) in enumerate(row_cols):
             ax = axes[r_idx, c_idx]
             sub = values[mask]
             cnt = len(sub)
             pct = 100.0 * cnt / max(n_tot, 1)
-            if r_idx < 2:
-                x_lo, x_hi = logit_col_xlims[c_idx]
+            if xlims is not None:
+                x_lo, x_hi = xlims[c_idx]
             elif cnt > 0:
                 x_lo, x_hi = (float(sub.min()), float(sub.max()))
                 if x_hi <= x_lo:
                     x_lo, x_hi = (x_lo - 0.5, x_hi + 0.5)
             else:
                 x_lo, x_hi = (0.0, 1.0)
-            n_bins = args.bins * 2 if c_idx == 0 else args.bins
-            edges = np.linspace(x_lo, x_hi, n_bins + 1)
+            edges = np.linspace(
+                x_lo, x_hi, (args.bins * 2 if c_idx == 0 else args.bins) + 1
+            )
             if cnt > 0:
                 sns.histplot(
                     x=sub,
@@ -149,44 +155,30 @@ def main() -> None:
                     ax=ax,
                 )
                 s_m3, s_m2, s_m1, s_0, s_p1, s_p2, s_p3 = np.percentile(sub, SIGMA_PCTS)
-                ax.axvline(
-                    s_m3,
-                    color="#94a3b8",
-                    linestyle=(0, (1, 2)),
-                    linewidth=1.0,
-                    label=f"±3σ={s_m3:.3f}/{s_p3:.3f}",
-                )
-                ax.axvline(s_p3, color="#94a3b8", linestyle=(0, (1, 2)), linewidth=1.0)
-                ax.axvline(
-                    s_m2,
-                    color="#64748b",
-                    linestyle=":",
-                    linewidth=1.1,
-                    label=f"±2σ={s_m2:.3f}/{s_p2:.3f}",
-                )
-                ax.axvline(s_p2, color="#64748b", linestyle=":", linewidth=1.1)
-                ax.axvline(
-                    s_m1,
-                    color="#334155",
-                    linestyle="-.",
-                    linewidth=1.1,
-                    label=f"±1σ={s_m1:.3f}/{s_p1:.3f}",
-                )
-                ax.axvline(s_p1, color="#334155", linestyle="-.", linewidth=1.1)
+                for lo_v, hi_v, col_v, ls_v, lbl_v in (
+                    (s_m3, s_p3, "#94a3b8", (0, (1, 2)), f"±3σ={s_m3:.2f}/{s_p3:.2f}"),
+                    (s_m2, s_p2, "#64748b", ":", f"±2σ={s_m2:.2f}/{s_p2:.2f}"),
+                    (s_m1, s_p1, "#334155", "-.", f"±1σ={s_m1:.2f}/{s_p1:.2f}"),
+                ):
+                    ax.axvline(
+                        lo_v, color=col_v, linestyle=ls_v, linewidth=1.0, label=lbl_v
+                    )
+                    ax.axvline(hi_v, color=col_v, linestyle=ls_v, linewidth=1.0)
                 ax.axvline(
                     s_0,
                     color="#0f172a",
                     linestyle="--",
-                    linewidth=1.4,
-                    label=f"0σ={s_0:.3f}",
+                    linewidth=1.3,
+                    label=f"0σ={s_0:.2f}",
                 )
                 ax.legend(
                     loc="upper center",
-                    fontsize=7.0,
+                    fontsize=6.8,
                     frameon=True,
                     facecolor="white",
                     framealpha=0.92,
                 )
+                ax.set_yscale("log")
             else:
                 ax.text(
                     0.5,
@@ -197,23 +189,18 @@ def main() -> None:
                     transform=ax.transAxes,
                     color="#64748b",
                 )
-            if cnt > 0:
-                ax.set_yscale("log")
             ax.set_xlim(x_lo, x_hi)
             sns.despine(ax=ax, top=True, right=True)
-            ax.set_title(
-                f"{col_title}\n(n={cnt:,}, {pct:.1f}%)",
-                fontsize=10.5,
-                fontweight="bold",
-            )
+            if r_idx == 0:
+                ax.set_title(
+                    f"{col_title}\n(n={cnt:,}, {pct:.1f}%)",
+                    fontsize=10.2,
+                    fontweight="bold",
+                )
             ax.set_ylabel(
                 f"{metric_name}\nCount" if c_idx == 0 else "",
-                fontsize=9.5,
+                fontsize=9.2,
                 fontweight="bold",
-            )
-            ax.set_xlabel(
-                "Probability" if r_idx == 2 else "Logit" if r_idx == 1 else "",
-                fontsize=9.5,
             )
     max_y = max((ax.get_ylim()[1] for ax in axes.flat), default=10.0)
     for ax in axes.flat:
@@ -229,7 +216,7 @@ def main() -> None:
     fig.savefig(out_path, dpi=160)
     plt.close(fig)
     print(
-        f"Saved 3x4 Seaborn histogram figure to {out_path} (n={n_tot:,})",
+        f"Saved 5x4 Seaborn histogram figure to {out_path} (n={n_tot:,})",
         file=sys.stderr,
     )
 
