@@ -315,10 +315,14 @@ class BagOfTokensSpamModel(PreTrainedModel):
                 embeddings = lg / (1.0 + lg)
         spam_logits = self.spam_head(embeddings)
         spam_probs = torch.softmax(spam_logits, dim=-1)
+        verdict = spam_logits[:, 1] - spam_logits[:, 0]
+        evidence = spam_logits[:, 1] + spam_logits[:, 0]
         return {
             "embeddings": embeddings,
             "spam_logits": spam_logits,
             "spam_probs": spam_probs,
+            "verdict": verdict,
+            "evidence": evidence,
         }
 
 
