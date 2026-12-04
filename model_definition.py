@@ -1,6 +1,6 @@
 import torch
 
-SPARSE_MODES = ("learned", "binary", "count", "log1p")
+SPARSE_MODES = ("learned", "binary", "count", "log1p", "softlog")
 SPARSE_MODE_TO_ID = {m: i for i, m in enumerate(SPARSE_MODES)}
 ID_TO_SPARSE_MODE = {i: m for i, m in enumerate(SPARSE_MODES)}
 import torch.nn as nn
@@ -247,7 +247,7 @@ class BagOfTokensSpamConfig(PretrainedConfig):
         **kwargs,
     ):
         super().__init__(**kwargs)
-        if sparse_mode not in ("binary", "count", "log1p"):
+        if sparse_mode not in ("binary", "count", "log1p", "softlog"):
             raise ValueError(
                 f"BagOfTokensSpamConfig sparse_mode must be binary/count/log1p, got {sparse_mode!r}"
             )
@@ -310,6 +310,9 @@ class BagOfTokensSpamModel(PreTrainedModel):
             embeddings.scatter_add_(dim=1, index=input_ids, src=token_mask)
             if self.config.sparse_mode == "log1p":
                 embeddings = torch.log1p(embeddings)
+            elif self.config.sparse_mode == "softlog":
+                lg = torch.log1p(embeddings)
+                embeddings = lg / (1.0 + lg)
         spam_logits = self.spam_head(embeddings)
         spam_probs = torch.softmax(spam_logits, dim=-1)
         return {
