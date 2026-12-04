@@ -292,7 +292,7 @@ class _TrackingPixelVisitor:
         raw_href = (href or "").strip()
         clean_text = _clean_val(text)
         if raw_href.lower().startswith("data:"):
-            mime = raw_href.split(";", 1).pop(0) if ";" in raw_href else "data:unknown"
+            mime = raw_href.split(";", 1)[0] if ";" in raw_href else "data:unknown"
             return {
                 "type": "custom",
                 "output": f"[{clean_text}]([data-uri-link:{mime}])",
@@ -640,16 +640,18 @@ def _collect_x_signals(
 
 def _is_flattened_body(body: str) -> bool:
     lines = body.splitlines()
-    if lines and next(iter(lines)).startswith("Generated Features:"):
-        lines.pop(0)
-        if not lines or lines.pop(0) != "":
+    idx = 0
+    if idx < len(lines) and lines[idx].startswith("Generated Features:"):
+        idx += 1
+        if idx >= len(lines) or lines[idx] != "":
             return False
-    if not lines or lines.pop(0) != "1":
+        idx += 1
+    if idx >= len(lines) or lines[idx] != "1":
         return False
-    if not lines or next(iter(lines)) == "":
+    idx += 1
+    if idx >= len(lines) or lines[idx] == "":
         return True
-    first_hdr = lines.pop(0)
-    head, sep, _ = first_hdr.partition(":")
+    head, sep, _ = lines[idx].partition(":")
     return bool(sep) and head.lower() in PART_HEADERS_SET
 
 
