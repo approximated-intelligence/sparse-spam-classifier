@@ -9,14 +9,14 @@ from pathlib import Path
 os.environ["HF_HUB_OFFLINE"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoModel, AutoTokenizer
 
-import model_definition
 from email_normalization import (
     normalize_email,
     read_normalized_email,
     sample_balanced_dirs,
 )
+from model_definition import BagOfTokensSpamModel
 
 
 def _iter_eval_split(
@@ -148,7 +148,6 @@ def _batched_infer(
 
 
 def main() -> None:
-    _ = model_definition.SPARSE_MODES
     parser = argparse.ArgumentParser(
         description="Stream spam inference on a Maildir with HAM / UNC / SPAM 3-way labeling."
     )
@@ -247,11 +246,9 @@ def main() -> None:
         args.model, local_files_only=True, use_fast=True
     )
     model = (
-        AutoModel.from_pretrained(args.model, local_files_only=True)
-        .to(device)
-        .to(device)
-        .eval()
+        AutoModel.from_pretrained(args.model, local_files_only=True).to(device).eval()
     )
+    assert isinstance(model, BagOfTokensSpamModel) or hasattr(model, "spam_head")
     if args.ham or args.spam:
         paths_iter = _iter_eval_split(
             args.ham or ["./maildir/ham"],

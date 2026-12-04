@@ -12,8 +12,49 @@ import numpy as np
 import torch
 from transformers import AutoModel, AutoTokenizer, PreTrainedModel
 
-import model_definition
 from email_normalization import load_maildir, normalize_email, read_normalized_email
+from model_definition import BagOfTokensSpamModel
+
+
+def _quadrant_tag(ham_logit: float, spam_logit: float) -> str:
+    if ham_logit >= 0 and spam_logit >= 0:
+        return "Q1:Conflict(+h,+s)"
+    if ham_logit < 0 and spam_logit >= 0:
+        return "Q2:PureSpam(-h,+s)"
+    if ham_logit < 0 and spam_logit < 0:
+        return "Q3:LowSignal(-h,-s)"
+    return "Q4:PureHam(+h,-s)"
+
+
+def inspect_top_vocab(model: PreTrainedModel, tokenizer, top_n: int = 25) -> None:
+    w = model.spam_head.weight.detach().float().cpu()
+    diff = w[1] - w[0]
+    evid = w[1] + w[0]
+    valid = getattr(
+        model, "valid_token_mask", torch.ones(w.shape[1], dtype=torch.bool)
+    ).cpu()
+    ids = [i for i in range(w.shape[1]) if bool(valid[i])]
+    print(f"\n=== Top {top_n} Global SPAM Tokens (w_spam - w_ham) ===", flush=True)
+    for tid in sorted(ids, key=lambda i: float(diff[i]), reverse=True)[:top_n]:
+        print(
+            f"  {tokenizer.decode([tid])!r:<28} id={tid:<6d} verdict={float(diff[tid]):+6.3f} evidence={float(evid[tid]):+6.3f}",
+            flush=True,
+        )
+    print(f"\n=== Top {top_n} Global HAM Tokens (w_spam - w_ham) ===", flush=True)
+    for tid in sorted(ids, key=lambda i: float(diff[i]))[:top_n]:
+        print(
+            f"  {tokenizer.decode([tid])!r:<28} id={tid:<6d} verdict={float(diff[tid]):+6.3f} evidence={float(evid[tid]):+6.3f}",
+            flush=True,
+        )
+    print(
+        f"\n=== Top {top_n} High-Evidence Shared Tokens (w_spam + w_ham) ===",
+        flush=True,
+    )
+    for tid in sorted(ids, key=lambda i: float(evid[i]), reverse=True)[:top_n]:
+        print(
+            f"  {tokenizer.decode([tid])!r:<28} id={tid:<6d} verdict={float(diff[tid]):+6.3f} evidence={float(evid[tid]):+6.3f}",
+            flush=True,
+        )
 
 
 def score_texts(
@@ -204,7 +245,6 @@ def inspect_files(
 
 
 def main() -> None:
-    _ = model_definition.SPARSE_MODES
     parser = argparse.ArgumentParser(
         description="Evaluate spam classifier metrics and inspect token-level confidence drivers."
     )
@@ -240,6 +280,12 @@ def main() -> None:
         "--top-tokens", type=int, default=8, help="Top contributing tokens per side"
     )
     parser.add_argument(
+        "--top-vocab",
+        type=int,
+        default=0,
+        help="Print top N global spam/ham/shared tokens",
+    )
+    parser.add_argument(
         "--already-normalized",
         action="store_true",
         help="Skip normalize_email() for pre-flattened inputs",
@@ -250,7 +296,10 @@ def main() -> None:
         args.tokenizer or args.checkpoint, local_files_only=True, use_fast=True
     )
     model = AutoModel.from_pretrained(args.checkpoint, local_files_only=True).to(device)
+    assert isinstance(model, BagOfTokensSpamModel) or hasattr(model, "spam_head")
     model.eval()
+    if args.top_vocab > 0:
+        inspect_top_vocab(model, tokenizer, top_n=args.top_vocab)
     if args.file:
         inspect_files(
             model=model,
@@ -272,10 +321,8 @@ def main() -> None:
             top_k_tokens=args.top_tokens,
             already_normalized=args.already_normalized,
         )
-    elif not args.file:
-        parser.error(
-            "Provide either --ham and --spam for Maildir evaluation, or --file for single emails."
-        )
+    elif not args.file and args.top_vocab <= 0:
+        parser.error("Provide --ham/--spam, --file, or --top-vocab N.")
 
 
 if __name__ == "__main__":

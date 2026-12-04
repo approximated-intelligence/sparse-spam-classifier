@@ -10,12 +10,12 @@ import numpy as np
 import torch
 from transformers import AutoModel, AutoTokenizer, PreTrainedModel
 
-import model_definition
 from email_normalization import (
     normalize_email,
     read_normalized_email,
     sample_balanced_dirs,
 )
+from model_definition import BagOfTokensSpamModel
 
 
 def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
@@ -139,7 +139,6 @@ def _recall_at_fpr(
 
 
 def main() -> None:
-    _ = model_definition.SPARSE_MODES
     parser = argparse.ArgumentParser(
         description="Evaluate a trained spam checkpoint on a disjoint --offset / --limit Maildir split."
     )
@@ -184,6 +183,7 @@ def main() -> None:
     )
     assert tokenizer.is_fast, f"Expected fast tokenizer for {args.tokenizer}"
     model = AutoModel.from_pretrained(args.checkpoint, local_files_only=True).to(device)
+    assert isinstance(model, BagOfTokensSpamModel) or hasattr(model, "spam_head")
     model.eval()
     items = sample_balanced_dirs(
         args.ham or ["./maildir/ham"],
@@ -244,9 +244,17 @@ def main() -> None:
     for target_fpr in (0.01, 0.001, 0.0005, 0.0):
         rec, tp, fp, th_m = _recall_at_fpr(y_true, margins, target_fpr)
         print(
-            f"  target_fpr={target_fpr * 100:5.2f}% -> rec={rec * 100:6.2f}% (TP={tp}, FP={fp}, margin>{th_m:+.2f})",
+            f"  target_fpr={target_fpr * 100:5.2f}% -> rec={rec * 100:6.2f}% (TP={tp}, FP={fp}, verdict>{th_m:+.2f})",
             flush=True,
         )
+    print("\n=== Quadrant Summary (verdict = spam - ham) ===", flush=True)
+    for q_lbl, mask in (
+        ("Verdict > 0 (SPAM side)", margins > 0),
+        ("Verdict <= 0 (HAM side)", margins <= 0),
+    ):
+        h_c = int((mask & (y_true == 0)).sum())
+        s_c = int((mask & (y_true == 1)).sum())
+        print(f"  {q_lbl:<26} -> HAM={h_c:5d}  SPAM={s_c:5d}", flush=True)
 
 
 if __name__ == "__main__":
