@@ -12,6 +12,7 @@ def main() -> None:
         description="Verify normalize_email round-trip idempotency across Maildir directories."
     )
     parser.add_argument(
+        "--maildir",
         "--dir",
         type=str,
         action="append",
@@ -19,17 +20,15 @@ def main() -> None:
         help="Maildir directory to check (can pass multiple times)",
     )
     parser.add_argument(
-        "--limit",
-        type=int,
-        default=None,
-        help="Optional max number of emails to check",
+        "--limit", type=int, default=None, help="Optional max number of emails to check"
     )
     args = parser.parse_args()
-
-    items = [item for d in args.dir for item in index_maildir(d, 0)]
+    seen_inodes: set[tuple[int, int]] = set()
+    items = [
+        item for d in args.dir for item in index_maildir(d, 0, seen_inodes=seen_inodes)
+    ]
     if args.limit is not None:
         items = items[: args.limit]
-
     for idx, item in enumerate(items, start=1):
         p = Path(item["path"])
         m1, t1 = normalize_email(p.read_bytes())
@@ -44,7 +43,6 @@ def main() -> None:
             )
             print("\n".join(diff[:40]), file=sys.stderr)
             sys.exit(1)
-
     print(f"IDEMPOTENCY_OK (checked={len(items)})")
 
 

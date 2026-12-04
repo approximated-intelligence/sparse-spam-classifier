@@ -40,7 +40,7 @@ def _sigma_quantiles(vals: list[int]) -> dict[str, int]:
         }
     s = sorted(vals)
     n = len(s)
-    out = {"min": next(iter(s)), "p50": s[n // 2], "max": s[-1]}
+    out = {"min": s[0], "p50": s[n // 2], "max": s[-1]}
     for z, q in ONE_SIDED_SIGMAS:
         out[f"{z}s"] = s[min(n - 1, int(n * q))]
     return out
@@ -129,10 +129,8 @@ def audit_interleaved(
             if "\nX-Wire-" in "\n" + hdrs:
                 st["has_x_wire"] += 1
             body_lines = body.splitlines()
-            if body_lines and next(iter(body_lines)).startswith("Generated Features:"):
-                for flag in (
-                    next(iter(body_lines)).removeprefix("Generated Features:").split()
-                ):
+            if body_lines and body_lines[0].startswith("Generated Features:"):
+                for flag in body_lines[0].removeprefix("Generated Features:").split():
                     st["signals"][flag] += 1
                 body_after_flags = "\n".join(body_lines[2:]).strip()
             else:

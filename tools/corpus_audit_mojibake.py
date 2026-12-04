@@ -356,7 +356,9 @@ def main() -> None:
         help="Spam Maildir directory (repeatable)",
     )
     p.add_argument(
+        "--maildir",
         "--dir",
+        dest="dir",
         type=str,
         action="append",
         default=[],

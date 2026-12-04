@@ -30,7 +30,13 @@ def main() -> None:
         description="Preview normalized emails on stdout or export them into a single Maildir."
     )
     parser.add_argument(
-        "--dir", type=str, action="append", default=None, help="Input Maildir directory"
+        "--maildir",
+        "--dir",
+        dest="dir",
+        type=str,
+        action="append",
+        default=None,
+        help="Input Maildir directory",
     )
     parser.add_argument(
         "--file", type=str, action="append", default=None, help="Input email file"
@@ -55,8 +61,19 @@ def main() -> None:
     out_dir = Path(args.out_maildir) if args.out_maildir else None
     if out_dir is not None:
         init_maildir(out_dir)
+    norm_cache: dict[tuple[int, int], tuple[str, str]] = {}
     for idx, path in enumerate(paths):
-        mid, norm = normalize_email(path.read_bytes())
+        try:
+            st = path.stat()
+            key: tuple[int, int] | None = (st.st_dev, st.st_ino)
+        except OSError:
+            key = None
+        if key is not None and key in norm_cache:
+            mid, norm = norm_cache[key]
+        else:
+            mid, norm = normalize_email(path.read_bytes())
+            if key is not None:
+                norm_cache[key] = (mid, norm)
         if out_dir is not None:
             dest = deliver_maildir(out_dir, idx, norm)
             print(f"[{idx}] -> {dest} ({mid})", flush=True)
