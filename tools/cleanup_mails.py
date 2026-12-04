@@ -17,7 +17,7 @@ BUCKETS = (
 def main() -> None:
     if len(sys.argv) < 3:
         print(
-            "Usage: uv run sort_from_tsv.py <disagreements.tsv> <target_base_dir> [--dry-run]",
+            "Usage: uv run tools/cleanup_mails.py <disagreements.tsv> <target_base_dir> [--dry-run]",
             file=sys.stderr,
         )
         sys.exit(1)
