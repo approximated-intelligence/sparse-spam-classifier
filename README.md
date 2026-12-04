@@ -1,6 +1,6 @@
 # Sparse Spam Classifier
 
-Train a linear spam classification head (`spam_head`) over frozen sparse vocabulary embeddings (`ModernBertWithSparseHeadModel`) and lexical null-hypothesis baselines.
+Train a linear spam classification head (`spam_head`) over frozen ModernBERT sparse vocabulary embeddings (`ModernBertWithSparseHeadModel`) or fast tokenizer-only bag-of-tokens representations (`BagOfTokensSpamModel`), with an option to train a custom ByteLevel BPE tokenizer (`train_bpe_tokenizer.py`).
 
 ## Installation
 
@@ -12,9 +12,10 @@ cd sparse-spam-classifier
 # Install dependencies (requires uv)
 uv sync --extra cuda  # or: uv sync --extra cpu
 ```
+
 ## Sparse Modes (`--sparse-mode`)
 
-All training and encoding scripts support four `--sparse-mode` choices stored in `config.json`:
+All training and encoding scripts support five `--sparse-mode` choices stored in `config.json`:
 
 | Mode | Description | Neural Backbone |
 | --- | --- | --- |
@@ -22,6 +23,17 @@ All training and encoding scripts support four `--sparse-mode` choices stored in
 | `binary` | Multi-hot token presence (`1.0` per unique non-special token ID) | No (tokenizer-only) |
 | `count` | Raw subword occurrence counts per email | No (tokenizer-only) |
 | `log1p` | Sublinear `log1p(count)` term frequency per email | No (tokenizer-only) |
+| `softlog` | Bounded saturating `log1p(count) / (1 + log1p(count))` in `[0, 1)` | No (tokenizer-only) |
+
+## Optional Custom BPE Tokenizer (`train_bpe_tokenizer.py`)
+
+```bash
+# Train a 1-epoch custom ByteLevel BPE tokenizer + initialized BagOfTokensSpamModel
+uv run --extra cpu python train_bpe_tokenizer.py \
+  --corpus ./maildir/ham --corpus ./maildir/spam \
+  --sparse-mode binary --output-dir ./models/custom-bpe-64k
+```
+
 ## Local Maildir Training & Inspection
 
 ```bash
@@ -31,10 +43,13 @@ uv run --extra cpu python train_spam.py \
   --ham ./maildir/ham --spam ./maildir/spam \
   --epochs 3 --batch-size 32 --grad-accum 1 --lr 5e-3 --output-dir ./checkpoints-spam
 
-# Inspect token-level logit attribution & evaluate on Maildir folders
-PYTHONPATH=. uv run --extra cpu python tools/inspect_spam_checkpoint.py ./checkpoints-spam \
-  --ham ./maildir/eval_ham --spam ./maildir/eval_spam
+# Evaluate on a held-out split & inspect token-level logit drivers
+uv run --extra cpu python tools/checkpoint_eval.py \
+  --model ./checkpoints-spam --ham ./maildir/ham --spam ./maildir/spam --offset 100000
+uv run --extra cpu python tools/checkpoint_inspect.py \
+  --model ./checkpoints-spam --ham ./maildir/eval_ham --spam ./maildir/eval_spam
 ```
+
 ### Split-Host Streaming Spam Training (via Jump Host)
 
 Stream anonymous `SPSF` sparse records from a CPU mail host to a GPU training host without raw email text leaving the mail server:
@@ -78,18 +93,19 @@ ssh -J user@jump-host user@mail-host \
   | tee train.log
 ```
 
-#### Resolving Misclassified Samples Locally (`tools/local_resolver.py`)
+#### Resolving Misclassified Samples Locally (`tools/train_resolve_samples.py`)
 
 `train_spam_stdin.py` logs repeatedly misclassified records by anonymous `sample#<idx>`. On the mail host, resolve those indices back to local file paths and `Message-ID`s using either the `--manifest` TSV or identical Maildir sampling flags (`--ham`, `--spam`, `--limit` with `seed=42`):
 
 ```bash
 # Using the manifest written during encoding (recommended)
-PYTHONPATH=. uv run --extra cpu python tools/local_resolver.py --manifest ./manifest.tsv train.log
+uv run --extra cpu python tools/train_resolve_samples.py --manifest ./manifest.tsv train.log
 
 # Or deterministically re-sampling the same Maildir directories without a manifest
-PYTHONPATH=. uv run --extra cpu python tools/local_resolver.py \
+uv run --extra cpu python tools/train_resolve_samples.py \
   --ham ./maildir/ham --spam ./maildir/spam --limit 20000 train.log
 ```
+
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE.md) file for details.
