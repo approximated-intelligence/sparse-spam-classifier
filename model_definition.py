@@ -324,10 +324,12 @@ class BagOfTokensSpamModel(PreTrainedModel):
 
 AutoConfig.register("bag-of-tokens-spam", BagOfTokensSpamConfig)
 AutoModel.register(BagOfTokensSpamConfig, BagOfTokensSpamModel)
+BACKBONE_SPECIAL_TOKENS = frozenset({"[PAD]"})
 
 
 def collect_invalid_token_ids(tokenizer, config) -> list[int]:
-    sids = set(tokenizer.all_special_ids)
+    vocab = tokenizer.get_vocab()
+    sids = {int(vocab[tok]) for tok in BACKBONE_SPECIAL_TOKENS if tok in vocab}
     for attr in (
         "cls_token_id",
         "sep_token_id",
